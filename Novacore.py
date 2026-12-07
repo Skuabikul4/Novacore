@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-NOVA CORE — Expansión .io  v2.3  (Árbol tecnológico + industria avanzada)
+NOVA CORE — Expansión .io  v2.4  (Menú principal, IA mejorada, ventana adaptable)
 ========================================================================
+Novedades v2.4: menú principal con batalla en vivo, modos (Campaña/Infinito/Sandbox), guardado, logros,
+  resolución adaptable, rutas junto al .exe, IA nueva (posturas V, retirada, kiting, prioridades),
+  enemigos (Sanador, Ariete, Bombardero, Titán), Cryo, Ignis, Domo Escudo, Artillería, eventos de oleada.
 Novedades v2.3:
 • ÁRBOL TECNOLÓGICO: 31 nodos en 6 niveles. Solo las raíces al inicio;
   cada investigación abre sus ramas. Conexiones, candados y detalle.
@@ -26,11 +29,16 @@ F copiar bloque · G cuadrícula · J objetivos · F11 pantalla completa
 
 Requisito: pip install pygame
 """
-import math, random, sys, os, json, heapq, traceback, importlib.util
+import math, random, sys, os, json, heapq, traceback, importlib.util, time
+if sys.stdout is None: sys.stdout = open(os.devnull, "w")      # .exe sin consola
+if sys.stderr is None: sys.stderr = open(os.devnull, "w")
 import pygame
 
-VERSION = "2.3-arbol"
-ANCHO, ALTO = 1280, 720
+VERSION = "2.4-menu"
+BASE_W, BASE_H = 1280, 720
+ANCHO, ALTO = BASE_W, BASE_H     # tamaño LÓGICO: se adapta a la ventana (ver Juego.on_resize)
+ESC_X = ESC_Y = 1.0               # factor ventana / lógico (para el ratón)
+MODO_DEMO = [False]               # True mientras el menú principal muestra su batalla de fondo
 TILE = 32
 MAP_W = MAP_H = 96
 MUNDO_W, MUNDO_H = MAP_W * TILE, MAP_H * TILE
@@ -46,7 +54,13 @@ DIFICULTADES = [("Fácil", 0.75, 1.3), ("Normal", 1.0, 1.0), ("Difícil", 1.35, 
 DIF_DESC = ["Enemigos con 25% menos de vida · más tiempo entre oleadas",
             "La experiencia equilibrada de siempre",
             "Enemigos 35% más fuertes · oleadas 20% más seguidas"]
-STATS = {"partidas": 0, "victorias": 0, "mejor_oleada": 0, "sonido": True, "dificultad": 1}
+STATS = {"partidas": 0, "victorias": 0, "mejor_oleada": 0, "sonido": True, "dificultad": 1,
+         "volumen": 0.8, "sacudida": True, "vineta": True, "suave": True, "autoguardado": True,
+         "objetivos": True, "pantalla_completa": False, "modo": 0, "muertes_total": 0,
+         "tiempo_total": 0.0, "logros": []}
+MODOS = [("Campaña", "Sobrevive a 10 oleadas y gana. La experiencia clásica con objetivos guiados."),
+         ("Infinito", "Las oleadas no terminan: cada vez más grandes, con jefes y eventos. ¿Hasta dónde llegas?"),
+         ("Sandbox", "Recursos infinitos, todo el árbol desbloqueado y núcleo invulnerable. Tú llamas las oleadas (N).")]
 
 # ============================================================ DATOS
 RECURSOS = ("cobre", "piedra", "hierro", "carbon", "titanio",
@@ -141,6 +155,17 @@ EDIFICIOS = {
                  "hp": 260, "req": "torreta7", "municion": "nucleonita", "dano": 120,
                  "cadencia": 2.2, "rango": 320, "area": 90,
                  "desc": "Colapso de singularidad: devastación de área."},
+    "torreta8": {"nombre": "Torreta Cryo", "cat": "def", "costo": {"silicio": 30, "hierro": 40, "plastanio": 6},
+                 "hp": 170, "req": "torreta8", "municion": "silicio", "dano": 6,
+                 "cadencia": 0.9, "rango": 140, "frio": 2.5,
+                 "desc": "Pulso gélido: ralentiza y daña a todos en su radio."},
+    "torreta9": {"nombre": "Torreta Ignis", "cat": "def", "costo": {"hierro": 35, "silicio": 20},
+                 "hp": 190, "req": "torreta9", "municion": "carbon", "dano": 9,
+                 "cadencia": 0.14, "rango": 105, "llama": True,
+                 "desc": "Lanzallamas: arrasa en cono a corta distancia."},
+    "domo":     {"nombre": "Domo Escudo", "cat": "def", "costo": {"plastanio": 20, "silicio": 35},
+                 "hp": 300, "req": "domo", "domo": {"radio": 135, "escudo": 600, "regen": 30},
+                 "desc": "Absorbe proyectiles enemigos en un radio. Se regenera."},
     "muro":     {"nombre": "Muro", "cat": "def", "costo": {"piedra": 6}, "hp": 420,
                  "desc": "Barrera. Los enemigos la rodean o la rompen."},
     "muro2":    {"nombre": "Muro Blindado", "cat": "def", "costo": {"piedra": 20, "acero": 4},
@@ -159,6 +184,9 @@ EDIFICIOS = {
     "puesto_a": {"nombre": "Puesto Aéreo", "cat": "uni", "costo": {"hierro": 60, "silicio": 30},
                  "hp": 240, "req": "puesto_a", "lineas": ["at", "as"],
                  "desc": "Fabrica unidades aéreas T1. Clic para producir."},
+    "puesto_c": {"nombre": "Puesto de Artillería", "cat": "uni", "costo": {"hierro": 70, "grafito": 40},
+                 "hp": 260, "req": "puesto_c", "lineas": ["gc"],
+                 "desc": "Fabrica artillería móvil: daño de área a gran distancia."},
     "mejora2":  {"nombre": "Reconstructor T2", "cat": "uni", "costo": {"hierro": 50, "acero": 25},
                  "hp": 200, "req": "mejora2", "tier": 2, "desc": "Mejora unidades T1 cercanas a T2."},
     "mejora3":  {"nombre": "Reconstructor T3", "cat": "uni", "costo": {"acero": 60, "silicio": 40},
@@ -241,6 +269,14 @@ TECNOLOGIAS = [
     # --- Nivel 5 ---
     {"id": "torreta7", "nombre": "Torreta Singular", "col": 5, "fila": 3, "reqs": ["nucleonita"],
      "costo": {"nucleonita": 10, "fase": 20}, "desc": "Daño 120 de área. El fin de todo."},
+    {"id": "torreta9", "nombre": "Torreta Ignis", "col": 2, "fila": 1, "reqs": ["silicio"],
+     "costo": {"hierro": 40, "silicio": 20}, "desc": "Lanzallamas de corto alcance (carbón)."},
+    {"id": "torreta8", "nombre": "Torreta Cryo", "col": 4, "fila": 1, "reqs": ["altohorno"],
+     "costo": {"plastanio": 15, "silicio": 40}, "desc": "Ralentiza a todos los enemigos cercanos."},
+    {"id": "domo", "nombre": "Domo Escudo", "col": 4, "fila": 2, "reqs": ["fase"],
+     "costo": {"plastanio": 20, "silicio": 40}, "desc": "Escudo regenerable contra proyectiles."},
+    {"id": "puesto_c", "nombre": "Artillería", "col": 3, "fila": 6, "reqs": ["puesto_a"],
+     "costo": {"hierro": 60, "grafito": 35}, "desc": "Unidades de artillería de área."},
     {"id": "mejora_disparo2", "nombre": "Arma MK-III", "col": 5, "fila": 4, "reqs": ["nucleonita"],
      "costo": {"nucleonita": 8, "titanio": 40}, "desc": "Tu unidad dispara con daño x4 (48)."},
 ]
@@ -263,6 +299,10 @@ LINEAS = {
            "base": {"hp": 45, "cura": 5, "rango": 140, "vel": 135},
            "costo": {"cobre": 25, "piedra": 12}, "tprod": 8},
 }
+LINEAS["gc"] = {"nombre": "Terrestre · Artillería", "clase": "ataque", "aire": False,
+                "nombres": ["Mortero", "Obús", "Cañón", "Coloso de asedio", "Devastador"],
+                "base": {"hp": 75, "dano": 14, "cad": 1.7, "rango": 230, "vel": 58},
+                "costo": {"hierro": 30, "grafito": 15}, "tprod": 10}
 TIER_HP    = [1, 2.1, 4.2, 7.5, 12.0]
 TIER_DMG   = [1, 1.9, 3.4, 5.6, 9.0]
 TIER_VEL   = [1, 1.04, 1.08, 1.06, 1.02]
@@ -311,13 +351,37 @@ ENEMIGO_TIPO = {
                   "botin": {"hierro": 3, "grafito": 1}, "comp": "ranged", "rango": 260, "cad": 2.4},
     "bruto":     {"hp": 900, "vel": 26, "dano": 40, "radio": 24, "color": (248, 74, 112),
                   "botin": {"titanio": 15, "aleacion": 5}, "comp": "nucleo", "boss": True},
+    "sanador":   {"hp": 70, "vel": 40, "dano": 0, "radio": 11, "color": (120, 232, 160),
+                  "botin": {"cobre": 3, "grafito": 1}, "comp": "apoyo", "cura": 9.0},
+    "ariete":    {"hp": 420, "vel": 30, "dano": 26, "radio": 17, "color": (214, 150, 80),
+                  "botin": {"hierro": 4, "acero": 2}, "comp": "nucleo", "asedio": 2.4},
+    "bombardero": {"hp": 95, "vel": 66, "dano": 34, "radio": 12, "color": (190, 120, 240),
+                  "botin": {"hierro": 2, "silicio": 2}, "comp": "bomber", "aire": True},
+    "titan":     {"hp": 1900, "vel": 22, "dano": 58, "radio": 30, "color": (250, 96, 60),
+                  "botin": {"titanio": 30, "aleacion": 12, "plastanio": 8}, "comp": "nucleo",
+                  "boss": True, "onda": 130},
 }
 COMP_DESC = {"nucleo": "Avanza hacia el núcleo", "economia": "Caza tu economía",
-             "ranged": "Dispara a distancia", "caza": "Caza torretas y tropas"}
+             "ranged": "Dispara a distancia", "caza": "Caza torretas y tropas",
+             "apoyo": "Cura a los demás enemigos", "bomber": "Bombardea tu base desde el aire"}
 
 # ============================================================ UTILIDADES
 def clamp(v, a, b): return a if v < a else b if v > b else v
 def dif_ang(a, b): return (b - a + math.pi) % (2 * math.pi) - math.pi
+
+def raton():
+    """Posición del ratón en coordenadas LÓGICAS (ya corregida por el escalado de la ventana)."""
+    x, y = pygame.mouse.get_pos()
+    return (x / ESC_X, y / ESC_Y)
+
+def a_logico(p):
+    return (p[0] / ESC_X, p[1] / ESC_Y)
+
+def calcular_logico(w, h):
+    """Tamaño lógico para una ventana w×h: nunca menor que 1280×720 (nada se corta) y
+    sin barras negras: la dimensión sobrante enseña más mundo y la interfaz se ancla a los bordes."""
+    s = max(0.35, min(w / BASE_W, h / BASE_H))
+    return max(BASE_W, int(round(w / s))), max(BASE_H, int(round(h / s)))
 
 _fuentes = {}
 def fuente(tam, mono=False, bold=False):
@@ -356,12 +420,69 @@ def txt(surf, s, x, y, tam, color=(222, 228, 238), align="topleft", bold=False, 
     surf.blit(im, r)
     return r
 
+_CAJAS = {}
 def caja(surf, x, y, w, h, alfa=205):
-    s = pygame.Surface((int(w), int(h)), pygame.SRCALPHA)
-    s.fill((16, 17, 22, alfa))
-    pygame.draw.rect(s, (94, 99, 114, 235), s.get_rect(), 1, border_radius=4)
-    pygame.draw.line(s, (140, 146, 162, 90), (3, 1), (int(w) - 3, 1), 1)
-    surf.blit(s, (int(x), int(y)))
+    w, h = max(8, int(w)), max(8, int(h))
+    k = (w, h, alfa)
+    sp = _CAJAS.get(k)
+    if sp is None:
+        if len(_CAJAS) > 160: _CAJAS.clear()
+        sp = pygame.Surface((w, h), pygame.SRCALPHA)
+        for yy in range(h):
+            t = yy / max(1, h - 1)
+            pygame.draw.line(sp, (int(24 - 9 * t), int(26 - 9 * t), int(35 - 12 * t), alfa), (0, yy), (w, yy))
+        mask = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=6)
+        sp.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+        pygame.draw.rect(sp, (98, 104, 124, 240), sp.get_rect(), 1, border_radius=6)
+        pygame.draw.line(sp, (160, 168, 190, 70), (7, 1), (w - 7, 1), 1)
+        a = (255, 186, 92, 190); L = min(9, w // 4, h // 4)
+        for px, py, dx, dy in ((3, 3, 1, 1), (w - 4, 3, -1, 1), (3, h - 4, 1, -1), (w - 4, h - 4, -1, -1)):
+            pygame.draw.line(sp, a, (px, py), (px + dx * L, py), 1)
+            pygame.draw.line(sp, a, (px, py), (px, py + dy * L), 1)
+        _CAJAS[k] = sp
+    surf.blit(sp, (int(x), int(y)))
+
+_BRILLOS = {}
+def brillo(color, r):
+    r = max(3, int(r)); k = (tuple(color), r)
+    sp = _BRILLOS.get(k)
+    if sp is None:
+        if len(_BRILLOS) > 300: _BRILLOS.clear()
+        sp = pygame.Surface((r * 2, r * 2)); sp.fill((0, 0, 0))
+        for i in range(r, 0, -2):
+            f = (1 - i / r) ** 2 * 0.9
+            pygame.draw.circle(sp, (int(color[0] * f), int(color[1] * f), int(color[2] * f)), (r, r), i)
+        _BRILLOS[k] = sp
+    return sp
+
+def dib_brillo(surf, x, y, color, r):
+    sp = brillo(color, r)
+    surf.blit(sp, (int(x) - sp.get_width() // 2, int(y) - sp.get_height() // 2),
+              special_flags=pygame.BLEND_RGB_ADD)
+
+_SOMBRAS = {}
+def dib_sombra(surf, x, y, rx, ry=None, alfa=80):
+    rx = max(2, int(rx)); ry = max(2, int(ry if ry else rx * 0.55)); k = (rx, ry, alfa)
+    sp = _SOMBRAS.get(k)
+    if sp is None:
+        sp = pygame.Surface((rx * 2 + 2, ry * 2 + 2), pygame.SRCALPHA)
+        pygame.draw.ellipse(sp, (0, 0, 0, alfa), sp.get_rect())
+        _SOMBRAS[k] = sp
+    surf.blit(sp, (int(x) - rx, int(y) - ry))
+
+def parrafo(surf, texto, x, y, ancho, tam=16, color=(205, 210, 220), interl=None, bold=False):
+    """Escribe texto con salto de línea automático; devuelve la y final."""
+    f = fuente(tam, False, bold); interl = interl or int(tam * 1.35)
+    for src in str(texto).split("\n"):
+        linea = ""
+        for p in src.split(" "):
+            prueba = (linea + " " + p).strip()
+            if f.size(prueba)[0] <= ancho or not linea: linea = prueba
+            else:
+                surf.blit(f.render(linea, True, color), (int(x), int(y))); y += interl; linea = p
+        surf.blit(f.render(linea, True, color), (int(x), int(y))); y += interl
+    return y
 
 def icono_res(surf, res, cx, cy, r=6):
     col = RES_INFO[res]["color"]
@@ -421,6 +542,11 @@ def dib_icono_ed(surf, tipo, cx, cy):
             yy = cy + 5 - i * 4
             pygame.draw.line(surf, col, (cx - 5, yy), (cx, yy - 3), 2)
             pygame.draw.line(surf, col, (cx, yy - 3), (cx + 5, yy), 2)
+    elif "domo" in cfg:
+        c = (130, 200, 255)
+        pygame.draw.rect(surf, (48, 58, 74), (cx - 9, cy - 3, 18, 12), border_radius=2)
+        pygame.draw.arc(surf, c, (cx - 10, cy - 12, 20, 20), 0, math.pi, 2)
+        pygame.draw.circle(surf, c, (cx, cy + 2), 3)
     elif "reparar" in cfg:
         g = (110, 230, 140)
         pygame.draw.rect(surf, (50, 66, 58), (cx - 9, cy - 9, 18, 18), border_radius=2)
@@ -557,6 +683,9 @@ class Enemigo:
         self.stuck = 0.0; self.sin_ruta = 0
         self.camino = None; self.camino_dest = None; self.camino_cd = 0.0
         self.en_pared = False
+        self.lento = 0.0; self.cura = c.get("cura", 0.0); self.asedio = c.get("asedio", 1.0)
+        self.onda = c.get("onda", 0); self.t_onda = 4.0; self.vx = self.vy = 0.0
+        self.heal_t = 0.0
 
 class Edificio:
     def __init__(self, tipo, tx, ty):
@@ -569,6 +698,8 @@ class Edificio:
         self.cola = []
         self.almacen = None
         self.activo = True
+        self.escudo = float(EDIFICIOS[tipo].get("domo", {}).get("escudo", 0))
+        self.flash_esc = 0.0
 
 class Unidad:
     def __init__(self, x, y):
@@ -599,6 +730,7 @@ class Aliado:
         self.stuck = 0.0
         self.camino = None; self.camino_dest = None; self.camino_cd = 0.0
         self.en_pared = False
+        self.retira = False
 
 # ============================================================ MAPA
 def generar_mapa():
@@ -811,15 +943,37 @@ def init_sonidos():
         SND[k] = beep(*args)
 
 def tocar(nombre):
-    if not STATS.get("sonido", True): return
+    if not STATS.get("sonido", True) or MODO_DEMO[0]: return
     s = SND.get(nombre)
     if s:
-        try: s.play()
+        try:
+            s.set_volume(clamp(float(STATS.get("volumen", 0.8)), 0.0, 1.0)); s.play()
         except Exception: pass
 
 # ============================================================ MODS / DATOS
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+def _dir_base():
+    """Carpeta donde viven los datos del juego: la del .exe si está compilado (NO la carpeta
+    temporal de PyInstaller), o la del script. Si no se puede escribir ahí, usa ~/NovaCore."""
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(os.path.abspath(sys.executable))
+    elif "__compiled__" in globals():
+        base = os.path.dirname(os.path.abspath(sys.argv[0]))
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    try:
+        prueba = os.path.join(base, ".nc_escritura")
+        with open(prueba, "w") as f: f.write("ok")
+        os.remove(prueba)
+        return base
+    except Exception:
+        alt = os.path.join(os.path.expanduser("~"), "NovaCore")
+        try: os.makedirs(alt, exist_ok=True)
+        except Exception: pass
+        return alt
+
+BASE_DIR = _dir_base()
 MODS_DIR = os.path.join(BASE_DIR, "mods")
+RUTA_PARTIDA = os.path.join(BASE_DIR, "novacore_partida.json")
 RUTA_DATOS = os.path.join(BASE_DIR, "novacore_datos.json")
 
 def cargar_stats():
@@ -839,7 +993,7 @@ def guardar_stats():
     except Exception:
         pass
 
-API_DOC = """NOVA CORE — API DE MODS (v2.3)
+API_DOC = """NOVA CORE — API DE MODS (v2.4)
 ================================
 Los mods son carpetas en mods/<tu_mod>/ con info.hjson, mod.py y
 settings.json. mod.py define funciones-hook; el juego las llama con
@@ -1083,6 +1237,7 @@ class Api:
 
 GESTOR = None
 def mod_ev(nombre, *args):
+    if MODO_DEMO[0]: return
     if GESTOR is not None: GESTOR.evento(nombre, *args)
 
 class GestorMods:
@@ -1223,37 +1378,190 @@ OBJETIVOS = [
      "prog": lambda j: j.oleada - (1 if j.oleada_activa else 0), "rec": {}},
 ]
 
+TIPS = [
+    "Mantén E junto a una veta para minar a mano: es tu primer ingreso de cobre y piedra.",
+    "Coloca taladros sobre vetas; los de plasma extraen 4 veces más rápido.",
+    "Las torretas gastan munición del núcleo: sin su recurso, dejan de disparar.",
+    "Un Reparador junto a tus torretas y muros los mantiene en pie... y también cura a tus tropas.",
+    "Pulsa T para acelerar el tiempo (x2, x3) mientras esperas la siguiente oleada.",
+    "Pulsa N para llamar la oleada antes y llevarte un bono de recursos.",
+    "Tus tropas tienen posturas (V): defensa, escolta y ofensiva.",
+    "Los enemigos evitan las zonas muy batidas por torretas: cierra bien sus caminos con muros.",
+    "Los Sanadores enemigos curan a su grupo: elimínalos primero.",
+    "Mantén Shift para el modo mando: arrastra para seleccionar y haz clic para dar órdenes.",
+    "En el árbol tecnológico (I) solo se pueden investigar las ramas ya abiertas.",
+    "El juego se guarda solo entre oleadas: puedes continuar desde el menú principal.",
+    "Clic derecho sobre una estructura la vende y recuperas la mitad de su coste.",
+    "Una Torreta Cryo cerca de los muros frena a los enemigos mientras el resto dispara.",
+    "Los Bombarderos aéreos buscan tu economía: protege taladros y fábricas con torretas.",
+]
+
+NOVEDADES = [
+    "Menú principal: Campaña, Infinito y Sandbox",
+    "Interfaz adaptable: se ve completa en cualquier ventana",
+    "IA nueva para enemigos, torretas y tropas",
+    "Torretas Cryo e Ignis, Domo Escudo, Artillería",
+    "Sanador, Ariete, Bombardero y el jefe Titán",
+    "Eventos de oleada, guardado y logros",
+]
+
+HELP_PAGES = [
+    ("LO BÁSICO", [
+        "OBJETIVO: protege tu núcleo y sobrevive a las oleadas de enemigos.",
+        "WASD mueve tu unidad · el ratón apunta · clic izquierdo dispara.",
+        "Mantén E junto a una veta de mineral para minarla a mano.",
+        "Rueda del ratón: zoom. M: minimapa. P o Esc: pausa. F11: pantalla completa.",
+        "T cambia la velocidad del juego (x1, x2, x3) y N llama la siguiente oleada.",
+        "Sigue los OBJETIVOS de la esquina izquierda: te enseñan el juego y dan recursos.",
+    ]),
+    ("CONSTRUIR Y PRODUCIR", [
+        "B abre el modo construcción. 1-4 cambian de categoría; Q/E eligen el bloque.",
+        "Los taladros van SOBRE un mineral y mandan lo que extraen directo al núcleo.",
+        "Las máquinas (fundidora, forja...) transforman recursos del núcleo en otros mejores.",
+        "Las torretas consumen munición del núcleo: vigila que no se acabe.",
+        "Clic derecho vende una estructura (recuperas la mitad). F copia el bloque bajo el ratón.",
+        "G muestra la cuadrícula. Los Reparadores y el Domo Escudo mantienen la defensa viva.",
+    ]),
+    ("TROPAS Y COMBATE", [
+        "Los Puestos fabrican unidades; los Reconstructores las mejoran hasta T5.",
+        "V cambia la postura de las tropas: DEFENSA (guardan la base), ESCOLTA (te siguen)",
+        "y OFENSIVA (salen a cazar enemigos). Las heridas se retiran a curarse solas.",
+        "Mantén Shift para el modo mando: arrastra para elegir unidades y haz clic para ordenar.",
+        "Clic sobre un enemigo da orden de ATACAR; clic en el suelo, de MOVERSE. C libera.",
+        "Prioriza a los Sanadores y a los Kamikazes: son los que más daño evitable hacen.",
+    ]),
+    ("ÁRBOL TECNOLÓGICO Y CONSEJOS", [
+        "I abre el árbol: solo las 4 raíces están abiertas, cada nodo abre sus ramas.",
+        "Plastanio -> Fase -> Nucleonita es la cadena de materiales avanzados.",
+        "Los enemigos esquivan las zonas muy batidas: cierra caminos con muros y torretas.",
+        "Los eventos de oleada (enjambre, asalto aéreo, meteoros...) se avisan en el banner.",
+        "El juego se guarda entre oleadas; F5 guarda al instante. TAB abre el gestor de mods.",
+        "Modo Infinito: sin final. Modo Sandbox: recursos infinitos para probar ideas.",
+    ]),
+]
+
+LOGROS = [
+    ("primera", "Primera baja", "Destruye a tu primer enemigo", lambda j: j.muertes >= 1),
+    ("minero", "Minero", "Mina 50 minerales a mano", lambda j: j.minado_manual >= 50),
+    ("arquitecto", "Arquitecto", "Construye 40 estructuras", lambda j: j.construidos >= 40),
+    ("investigador", "Investigador", "Investiga 20 nodos del árbol", lambda j: len(j.tecnologias) >= 20),
+    ("erudito", "Erudito", "Completa todo el árbol tecnológico",
+     lambda j: len(j.tecnologias) >= len(TECNOLOGIAS)),
+    ("general", "General", "Ten 15 unidades a la vez", lambda j: len(j.aliados) >= 15),
+    ("titan", "Titán", "Mejora una unidad a T5", lambda j: j.max_tier >= 5),
+    ("jefe", "Cazajefes", "Derrota a un jefe", lambda j: j.jefes_muertos >= 1),
+    ("resistencia", "Resistencia", "Supera la oleada 5", lambda j: j.oleada_superada() >= 5),
+    ("fusion", "Fusión", "Sintetiza nucleonita", lambda j: j.nucleo.get("nucleonita", 0) >= 1),
+    ("victoria", "Superviviente", "Gana la campaña", None),
+    ("dificil", "Imparable", "Gana la campaña en Difícil", None),
+    ("infinito", "Sin límites", "Supera la oleada 15 en el modo Infinito",
+     lambda j: j.modo == 1 and j.oleada_superada() >= 15),
+    ("aniquilador", "Aniquilador", "500 bajas en total", lambda j: STATS.get("muertes_total", 0) >= 500),
+]
+MOTA_COL = [(60, 44, 26), (110, 80, 44), (170, 120, 60)]
+
 # ============================================================ JUEGO
 class Juego:
     def __init__(self):
+        self.dificultad = int(STATS.get("dificultad", 1))
+        self.modo = int(clamp(STATS.get("modo", 0), 0, 2))
+        self.vista_cache = {}
+        self.zoom = self.zoom_obj = 1.0
+        self.zmin = ZOOM_MIN
+        self.win_size = (0, 0)
+        self.pantalla_completa = bool(STATS.get("pantalla_completa", False))
+        self.tam_ventana_prev = (BASE_W, BASE_H)
+        self.mm_fondo = None; self.mm_logo = None; self.mm_hits = []
+        self.save_info = None
+        self.mm = {"pant": "principal", "sel": 0, "anim": {}, "rects": {}, "tip_i": 0, "tip_t": 0.0,
+                   "modo": self.modo, "dif": self.dificultad, "semilla": 0, "edit": False,
+                   "buf": "", "pag": 0, "conf": None, "t": 0.0, "mp": (0, 0), "motas": []}
+        ventana = pygame.display.get_surface()
+        self.on_resize(*ventana.get_size())
+        self.reiniciar(estado="menu")
+
+    # ------------------------------------------------ ventana / resolución adaptable
+    def layout(self):
+        A, L = ANCHO, ALTO
         self.rect_oleada = pygame.Rect(10, 10, 236, 96)
-        self.rect_res = pygame.Rect(ANCHO // 2 - 390, 8, 780, 46)
-        self.rect_mini = pygame.Rect(ANCHO - 216, 10, 206, 242)
-        self.rect_hotbar = pygame.Rect(ANCHO // 2 - 330, ALTO - 130, 660, 120)
-        self.rect_sel = pygame.Rect(10, ALTO - 96, 252, 86)
-        self.rect_menu = pygame.Rect(ANCHO // 2 - 240, ALTO // 2 - 185, 480, 370)
-        self.rect_inv = pygame.Rect(20, 36, 1240, 656)
-        self.rect_dev = pygame.Rect(ANCHO // 2 - 490, 48, 980, 624)
+        self.rect_res = pygame.Rect(A // 2 - 390, 8, 780, 46)
+        self.rect_mini = pygame.Rect(A - 216, 10, 206, 242)
+        self.rect_hotbar = pygame.Rect(A // 2 - 330, L - 130, 660, 120)
+        self.rect_sel = pygame.Rect(10, L - 96, 252, 86)
+        self.rect_menu = pygame.Rect(A // 2 - 240, L // 2 - 185, 480, 370)
+        self.rect_inv = pygame.Rect(20, 36, A - 40, L - 64)
+        self.rect_dev = pygame.Rect(A // 2 - 490, max(8, (L - 624) // 2), 980, 624)
         self.rect_obj = pygame.Rect(10, 116, 300, 78)
         self.rect_vel = pygame.Rect(self.rect_oleada.right - 74, self.rect_oleada.y + 8, 64, 22)
         self.rect_ya = pygame.Rect(self.rect_oleada.x + 8, self.rect_oleada.y + 28,
                                    self.rect_oleada.w - 16, 22)
-        self.dificultad = int(STATS.get("dificultad", 1))
+        self.rect_tropas = pygame.Rect(10, L - 124, 252, 24)
+
+    def on_resize(self, w, h):
+        """Se llama al arrancar y cada vez que cambia el tamaño real de la ventana."""
+        global ANCHO, ALTO, ESC_X, ESC_Y
+        lw, lh = calcular_logico(w, h)
+        ANCHO, ALTO = lw, lh
+        ESC_X, ESC_Y = w / lw, h / lh
+        self.win_size = (w, h)
+        self.lienzo = pygame.Surface((lw, lh))
+        try: self.lienzo = self.lienzo.convert()
+        except Exception: pass
+        self.pant = self.lienzo
+        self.layout()
         self.vineta = crear_vineta((6, 8, 14), 150)
         self.vineta_roja = crear_vineta((255, 40, 30), 190)
-        self.reiniciar()
+        self.vista_cache.clear(); self.mm_fondo = None; self.mm_logo = None
+        self.zmin = max(ZOOM_MIN, ANCHO / MUNDO_W + 0.002, ALTO / MUNDO_H + 0.002)
+        self.zoom_obj = clamp(self.zoom_obj, self.zmin, ZOOM_MAX)
+        self.zoom = clamp(self.zoom, self.zmin, ZOOM_MAX)
+        self.vw, self.vh = int(ANCHO / self.zoom), int(ALTO / self.zoom)
+
+    def presentar(self):
+        """Copia el lienzo lógico a la ventana real (con escalado suave si compensa)."""
+        v = pygame.display.get_surface()
+        if v is None: return
+        if v.get_size() == self.lienzo.get_size():
+            v.blit(self.lienzo, (0, 0)); return
+        try:
+            if STATS.get("suave", True) and v.get_width() * v.get_height() <= 2700000:
+                pygame.transform.smoothscale(self.lienzo, v.get_size(), v)
+            else:
+                pygame.transform.scale(self.lienzo, v.get_size(), v)
+        except Exception:
+            pygame.transform.scale(self.lienzo, v.get_size(), v)
+
+    def alternar_pantalla_completa(self):
+        try:
+            if self.pantalla_completa:
+                pygame.display.set_mode(self.tam_ventana_prev, pygame.RESIZABLE)
+            else:
+                self.tam_ventana_prev = pygame.display.get_surface().get_size()
+                pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+            self.pantalla_completa = not self.pantalla_completa
+            STATS["pantalla_completa"] = self.pantalla_completa; guardar_stats()
+        except Exception:
+            pass
 
     # ------------------------------------------------ estado
-    def reiniciar(self):
-        self.mapa = generar_mapa()
-        self.terreno = crear_terreno(self.mapa)
-        self.mini_base = crear_minimapa(self.mapa)
-        self.alc = zonas_alcanzables(self.mapa, MAP_W // 2, MAP_H // 2)
-        self.zona_spawn = [(x, y) for y in range(MAP_H) for x in range(MAP_W)
-                           if self.alc[y][x] and min(x, y, MAP_W - 1 - x, MAP_H - 1 - y) <= 6]
-        if len(self.zona_spawn) < 8:
+    def reiniciar(self, semilla=None, estado="intro", regenerar=True):
+        MODO_DEMO[0] = (estado == "menu")
+        self.max_ol = MAX_OLEADAS if self.modo == 0 else 0
+        self.sandbox = (self.modo == 2)
+        if regenerar or getattr(self, "mapa", None) is None:
+            if not semilla: semilla = random.randrange(1, 1000000)
+            self.semilla = int(semilla)
+            random.seed(self.semilla)
+            self.mapa = generar_mapa()
+            random.seed()
+            self.terreno = crear_terreno(self.mapa)
+            self.mini_base = crear_minimapa(self.mapa)
+            self.alc = zonas_alcanzables(self.mapa, MAP_W // 2, MAP_H // 2)
             self.zona_spawn = [(x, y) for y in range(MAP_H) for x in range(MAP_W)
-                               if self.alc[y][x] and math.hypot(x - MAP_W // 2, y - MAP_H // 2) > 30]
+                               if self.alc[y][x] and min(x, y, MAP_W - 1 - x, MAP_H - 1 - y) <= 6]
+            if len(self.zona_spawn) < 8:
+                self.zona_spawn = [(x, y) for y in range(MAP_H) for x in range(MAP_W)
+                                   if self.alc[y][x] and math.hypot(x - MAP_W // 2, y - MAP_H // 2) > 30]
         self.txc, self.tyc = MAP_W // 2, MAP_H // 2
         self.nucleo_x = self.txc * TILE + TILE / 2
         self.nucleo_y = self.tyc * TILE + TILE / 2
@@ -1268,7 +1576,8 @@ class Juego:
         self.oleada = 0; self.timer_oleada = TIEMPO_OLEADA; self.aplicar_dificultad()
         self.oleada_activa = False; self.pendientes = []; self.t_spawn = 0.0
         self.bordes = []
-        self.tiempo = 0.0; self.estado = "intro"; self.intro_t = 0.0
+        self.postura = 0; self.evento = None; self.t_meteoro = 0.0
+        self.tiempo = 0.0; self.estado = estado; self.intro_t = 0.0
         self.pausa = self.ayuda = self.inv_abierta = False
         self.dev = {"abierta": False, "tab": 0, "scroll": 0, "scroll_api": 0,
                     "scroll_log": 0, "exp": set(), "edit": None}
@@ -1278,7 +1587,7 @@ class Juego:
         self.minado_tile, self.minado_prog = None, 0.0
         self.cd_cons = 0.0; self.disparando = False
         self.muertes = self.construidos = self.unidades_creadas = 0
-        self.zoom_obj = self.zoom = 1.0
+        self.zoom_obj = self.zoom = max(1.0, self.zmin)
         self.camx = self.camy = 0; self.vw, self.vh = ANCHO, ALTO
         self.mouse_mundo = (0, 0)
         self.campo = None; self.campo_sucio = True; self.campo_cd = 0.0
@@ -1295,13 +1604,24 @@ class Juego:
         self.prod_acc = {r: 0 for r in RECURSOS}; self.rate = {r: 0.0 for r in RECURSOS}
         self.rate_t = 0.0
         self.alertas = {"nucleo": 0.0, "municion": 0.0}
-        self.listo = False; self.intro_hits = []; self.pausa_hits = []; self.conf = None
-        self.obj_i = 0; self.obj_cd = 0.5; self.obj_flash = 0.0; self.obj_visible = True
+        self.listo = (estado == "intro"); self.pausa_hits = []; self.fin_hits = []; self.conf = None
+        self.obj_i = 0; self.obj_cd = 0.5; self.obj_flash = 0.0
+        self.obj_visible = (not self.sandbox) and bool(STATS.get("objetivos", True))
+        self.logro_cd = 2.0
         self.minado_manual = 0; self.jefes_muertos = 0; self.max_tier = 1
         self.cam_fx = self.cam_fy = None
         self.show_grid = False
-        self.dev_log("Partida iniciada · NOVA CORE " + VERSION, (140, 220, 160))
-        mod_ev("al_iniciar")
+        self.postura = 0
+        self.cam_demo = (self.nucleo_x, self.nucleo_y)
+        if self.sandbox:
+            self.tecnologias = {t["id"] for t in TECNOLOGIAS}
+            for r in RECURSOS: self.nucleo[r] = 9999
+        if estado == "menu":
+            self.preparar_demo()
+        else:
+            self.dev_log("Partida iniciada · NOVA CORE %s · %s · semilla %d" %
+                         (VERSION, MODOS[self.modo][0], self.semilla), (140, 220, 160))
+            mod_ev("al_iniciar")
 
     def modo_mando(self):
         t = pygame.key.get_pressed()
@@ -1312,6 +1632,7 @@ class Juego:
         if self.mini_visible: rects.append(self.rect_mini)
         if self.build_mode: rects.append(self.rect_hotbar)
         if self.sel_unidades: rects.append(self.rect_sel)
+        if self.aliados: rects.append(self.rect_tropas)
         if self.estado == "jugando" and self.obj_visible and self.obj_i < len(OBJETIVOS):
             rects.append(self.rect_obj)
         if self.menu_ed is not None: rects.append(self.rect_menu)
@@ -1343,14 +1664,19 @@ class Juego:
         self.mensaje("Velocidad de juego x%d" % self.vel_juego, (255, 225, 130)); tocar("mando")
 
     def llamar_oleada(self):
-        if self.estado != "jugando" or self.oleada_activa or self.oleada >= MAX_OLEADAS: return
+        if self.estado != "jugando" or self.oleada_activa: return
+        if self.max_ol and self.oleada >= self.max_ol: return
         bono = int(max(0.0, self.timer_oleada) // 6)
         if bono > 0:
             self.nucleo["cobre"] += bono; self.nucleo["hierro"] += bono
             self.mensaje("Oleada adelantada: +%d cobre y +%d hierro" % (bono, bono), (130, 255, 170))
         self.timer_oleada = 0.0
 
+    def oleada_superada(self):
+        return self.oleada - (1 if self.oleada_activa else 0)
+
     def dano_nucleo(self, n):
+        if self.sandbox or MODO_DEMO[0]: return
         self.nucleo_hp -= n; self.flash_nucleo = 0.35; self.shake = max(self.shake, 3.0)
         if self.alertas["nucleo"] <= 0:
             self.alertas["nucleo"] = 9.0
@@ -1383,10 +1709,17 @@ class Juego:
         return str(tid)
 
     def registrar_fin(self, victoria):
+        if self.sandbox: return
         STATS["partidas"] += 1
         if victoria: STATS["victorias"] += 1
         sup = self.oleada if victoria else max(0, self.oleada - 1)
         STATS["mejor_oleada"] = max(STATS["mejor_oleada"], sup)
+        if victoria:
+            self.desbloquear("victoria")
+            if self.dificultad == 2: self.desbloquear("dificil")
+        try: os.remove(RUTA_PARTIDA)
+        except Exception: pass
+        self.save_info = None
         guardar_stats()
 
     def act_meta(self, dt):
@@ -1401,8 +1734,15 @@ class Juego:
                 self.rate[r] = self.rate[r] * 0.6 + self.prod_acc[r] / self.rate_t * 0.4
                 self.prod_acc[r] = 0
             self.rate_t = 0.0
+        STATS["tiempo_total"] = STATS.get("tiempo_total", 0.0) + dt
+        if self.sandbox:
+            for r in RECURSOS:
+                if self.nucleo[r] < 5000: self.nucleo[r] = 9999
+        self.logro_cd -= dt
+        if self.logro_cd <= 0:
+            self.logro_cd = 1.5; self.act_logros()
         self.obj_cd -= dt
-        if self.obj_cd <= 0 and self.obj_i < len(OBJETIVOS):
+        if self.obj_cd <= 0 and self.obj_i < len(OBJETIVOS) and not self.sandbox:
             self.obj_cd = 0.4
             ob = OBJETIVOS[self.obj_i]
             if ob["prog"](self) >= ob["meta"]:
@@ -1427,28 +1767,610 @@ class Juego:
         ed.giro += dt * (5 if curo else 1)
         if curo and random.random() < dt * 5: self.chispas(ed.x, ed.y, (110, 230, 140), 1, 45)
 
-    def click_intro(self, pos):
-        for r, acc in self.intro_hits:
-            if r.collidepoint(pos):
-                if acc == "start": self.listo = True; self.intro_t = max(self.intro_t, 3.0)
-                else: self.set_dificultad(acc)
-                return
+    # ------------------------------------------------ campo de flujo (ruta de enemigos)
+    def act_campo(self, dt):
+        self.campo_cd -= dt
+        if self.campo_sucio and self.campo_cd <= 0:
+            self.campo = calcular_campo(self.mapa, self.edificios, self.txc, self.tyc,
+                                        lambda ed: 10 + ed.hpmax // 8)
+            self.campo_sucio = False; self.campo_cd = 0.3
 
+    # ------------------------------------------------ demo del menú (batalla de fondo)
+    def colocar_directo(self, tipo, tx, ty):
+        if not (0 <= tx < MAP_W and 0 <= ty < MAP_H): return None
+        if self.mapa[ty][tx] == PARED or (tx, ty) in self.edificios: return None
+        ed = Edificio(tipo, tx, ty); self.edificios[(tx, ty)] = ed; self.campo_sucio = True
+        return ed
+
+    def preparar_demo(self):
+        self.demo_t = 0.0; self.demo_cd = 0.5
+        self.tecnologias = {t["id"] for t in TECNOLOGIAS}
+        self.nucleo = {r: 99999 for r in RECURSOS}
+        self.unidad.muerto = True
+        tipos = ["torreta1", "torreta2", "torreta3", "torreta5", "torreta4", "torreta6"]
+        n = 0
+        for i in range(12):
+            a = i * math.tau / 12 + 0.2
+            tx = self.txc + int(round(math.cos(a) * 4)); ty = self.tyc + int(round(math.sin(a) * 4))
+            if self.colocar_directo(tipos[n % len(tipos)], tx, ty): n += 1
+        for i in range(24):
+            a = i * math.tau / 24
+            self.colocar_directo("muro2", self.txc + int(round(math.cos(a) * 7)),
+                                 self.tyc + int(round(math.sin(a) * 7)))
+        self.colocar_directo("reparador", self.txc + 3, self.tyc + 3)
+        self.colocar_directo("reparador", self.txc - 3, self.tyc - 3)
+        for linea, tier, dx, dy in (("gt", 2, 60, 40), ("gt", 3, -64, 30), ("gs", 2, 20, 62),
+                                    ("at", 2, -30, -70), ("gt", 1, 70, -40)):
+            self.crear_unidad(linea, tier, self.nucleo_x + dx, self.nucleo_y + dy)
+        self.demo_spawns = [(x, y) for (x, y) in self.zona_spawn
+                            if 420 < math.hypot(x * TILE - self.nucleo_x, y * TILE - self.nucleo_y) < 800]
+        if len(self.demo_spawns) < 4:
+            self.demo_spawns = [(x, y) for (x, y) in self.zona_spawn
+                                if math.hypot(x * TILE - self.nucleo_x, y * TILE - self.nucleo_y) > 300] \
+                               or list(self.zona_spawn)
+        self.campo_sucio = True
+
+    def act_demo(self, dt):
+        self.demo_t += dt
+        self.zoom_obj = 1.0
+        self.nucleo_hp = self.nucleo_hpmax
+        self.astar_budget = 8
+        for r in RECURSOS:
+            if self.nucleo[r] < 50000: self.nucleo[r] = 99999
+        self.act_campo(dt)
+        self.act_edificios(dt)
+        self.act_enemigos(dt)
+        self.act_aliados(dt)
+        self.act_balas(dt); self.act_balas_e(dt)
+        for ed in self.edificios.values(): ed.hp = min(ed.hpmax, ed.hp + ed.hpmax * 0.06 * dt)
+        for a in self.aliados: a.hp = min(a.hpmax, a.hp + a.hpmax * 0.08 * dt)
+        self.demo_cd -= dt
+        if self.demo_cd <= 0 and len(self.enemigos) < 16:
+            self.demo_cd = random.uniform(1.2, 2.8)
+            tipo = random.choice(["drone", "drone", "veloz", "escupidor", "tanque", "avispa",
+                                  "kamikaze", "artillero"])
+            if self.demo_spawns:
+                tx, ty = random.choice(self.demo_spawns)
+                self.spawnear(tipo, tx * TILE + 16, ty * TILE + 16)
+            else:
+                self.spawnear(tipo)
+        a = self.demo_t * 0.05
+        self.cam_demo = (self.nucleo_x + math.cos(a) * 160 - ANCHO * 0.09,
+                         self.nucleo_y + math.sin(a * 1.3) * 110)
+
+    # ------------------------------------------------ flujo de partidas
+    def pantalla_carga(self, texto):
+        try:
+            s = self.pant
+            s.fill((10, 12, 18))
+            txt(s, "NOVA CORE", ANCHO / 2, ALTO / 2 - 40, 48, AMBAR, "center", bold=True)
+            txt(s, texto, ANCHO / 2, ALTO / 2 + 20, 22, (190, 198, 212), "center")
+            self.presentar(); pygame.display.flip(); pygame.event.pump()
+        except Exception:
+            pass
+
+    def nueva_partida(self):
+        mm = self.mm
+        self.modo = int(mm["modo"]); self.dificultad = int(mm["dif"])
+        STATS["modo"] = self.modo; STATS["dificultad"] = self.dificultad; guardar_stats()
+        self.pantalla_carga("Generando mundo...")
+        self.reiniciar(semilla=mm["semilla"] or None, estado="intro")
+
+    def ir_al_menu(self):
+        if self.estado == "jugando" and STATS.get("autoguardado", True):
+            self.guardar_partida(auto=True)
+        guardar_stats()
+        self.reiniciar(estado="menu", regenerar=False)
+        self.mm["pant"] = "principal"; self.mm["conf"] = None; self.mm["sel"] = 0
+        self.refrescar_save()
+
+    def info_partida(self):
+        try:
+            with open(RUTA_PARTIDA, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d if d.get("v") == 1 else None
+        except Exception:
+            return None
+
+    def refrescar_save(self):
+        self.save_info = self.info_partida()
+
+    def guardar_partida(self, auto=False):
+        if self.estado != "jugando": return False
+        try:
+            d = {"v": 1, "semilla": self.semilla, "modo": self.modo, "dif": self.dificultad,
+                 "oleada": self.oleada_superada(),
+                 "timer": 15.0 if self.oleada_activa else float(self.timer_oleada),
+                 "nucleo": dict(self.nucleo), "hp": self.nucleo_hp, "hpmax": self.nucleo_hpmax,
+                 "tec": sorted(self.tecnologias),
+                 "ed": [{"t": e.tipo, "x": e.tx, "y": e.ty, "hp": e.hp, "act": e.activo,
+                         "cola": [c["linea"] for c in e.cola],
+                         "alm": list(e.almacen) if e.almacen else None}
+                        for e in self.edificios.values()],
+                 "al": [{"l": a.linea, "t": a.tier, "x": a.x, "y": a.y, "hp": a.hp} for a in self.aliados],
+                 "u": [self.unidad.x, self.unidad.y, self.unidad.hp],
+                 "st": {"muertes": self.muertes, "construidos": self.construidos,
+                        "unidades": self.unidades_creadas, "minado": self.minado_manual,
+                        "jefes": self.jefes_muertos, "tier": self.max_tier, "obj": self.obj_i,
+                        "tiempo": self.tiempo},
+                 "fecha": time.strftime("%d/%m %H:%M")}
+            with open(RUTA_PARTIDA, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+            if not auto: self.mensaje("Partida guardada", (130, 255, 170)); tocar("ok")
+            else: self.mensaje("Autoguardado", (140, 170, 200))
+            return True
+        except Exception:
+            self.mensaje("No se pudo guardar la partida", (255, 110, 95))
+            return False
+
+    def cargar_partida(self):
+        d = self.info_partida()
+        if not d: return False
+        try:
+            self.modo = int(clamp(d.get("modo", 0), 0, 2)); self.dificultad = int(clamp(d.get("dif", 1), 0, 2))
+            self.pantalla_carga("Cargando partida...")
+            self.reiniciar(semilla=int(d["semilla"]), estado="jugando")
+            self.listo = True; self.intro_t = 3.0
+            for r in RECURSOS: self.nucleo[r] = int(d.get("nucleo", {}).get(r, 0))
+            self.nucleo_hpmax = int(d.get("hpmax", 1000))
+            self.nucleo_hp = min(self.nucleo_hpmax, float(d.get("hp", self.nucleo_hpmax)))
+            ids = {t["id"] for t in TECNOLOGIAS}
+            self.tecnologias = {t for t in d.get("tec", []) if t in ids}
+            for e in d.get("ed", []):
+                if e.get("t") not in EDIFICIOS: continue
+                ed = self.colocar_directo(e["t"], int(e["x"]), int(e["y"]))
+                if ed:
+                    ed.hp = min(ed.hpmax, float(e.get("hp", ed.hpmax)))
+                    ed.activo = bool(e.get("act", True))
+                    ed.cola = [{"linea": l} for l in e.get("cola", []) if l in LINEAS]
+                    alm = e.get("alm")
+                    if alm and alm[0] in LINEAS: ed.almacen = (alm[0], int(alm[1]))
+            for a in d.get("al", []):
+                if a.get("l") in LINEAS:
+                    u = self.crear_unidad(a["l"], int(clamp(a.get("t", 1), 1, 5)), float(a["x"]), float(a["y"]))
+                    if u:
+                        u.hp = min(u.hpmax, float(a.get("hp", u.hpmax))); u.anchor = (u.x, u.y)
+            ux, uy, uh = d.get("u", [self.unidad.x, self.unidad.y, self.unidad.hp])
+            self.unidad.x, self.unidad.y, self.unidad.hp = float(ux), float(uy), max(1.0, float(uh))
+            st = d.get("st", {})
+            self.muertes = int(st.get("muertes", 0)); self.construidos = int(st.get("construidos", 0))
+            self.unidades_creadas = int(st.get("unidades", 0)); self.minado_manual = int(st.get("minado", 0))
+            self.jefes_muertos = int(st.get("jefes", 0)); self.max_tier = int(st.get("tier", 1))
+            self.obj_i = int(st.get("obj", 0)); self.tiempo = float(st.get("tiempo", 0.0))
+            self.oleada = int(d.get("oleada", 0)); self.oleada_activa = False
+            self.timer_oleada = float(d.get("timer", self.t_oleada_base))
+            self.cam_fx, self.cam_fy = self.unidad.x, self.unidad.y
+            self.campo_sucio = True
+            self.mensaje("Partida cargada · oleada %d" % self.oleada, (140, 220, 255))
+            return True
+        except Exception:
+            traceback.print_exc()
+            self.reiniciar(estado="menu", regenerar=False); self.refrescar_save()
+            return False
+
+    # ------------------------------------------------ logros
+    def desbloquear(self, lid, nom=None):
+        if lid in STATS["logros"]: return
+        STATS["logros"].append(lid)
+        for l in LOGROS:
+            if l[0] == lid: nom = l[1]
+        self.mensaje("Logro desbloqueado: %s" % (nom or lid), (255, 220, 120)); tocar("mejora")
+        guardar_stats()
+
+    def act_logros(self):
+        if self.sandbox or MODO_DEMO[0]: return
+        for lid, nom, desc, f in LOGROS:
+            if f is None or lid in STATS["logros"]: continue
+            try: ok = f(self)
+            except Exception: ok = False
+            if ok: self.desbloquear(lid, nom)
+
+    # ------------------------------------------------ menú principal: lógica
+    def mm_items(self):
+        it = []
+        if self.save_info: it.append(("continuar", "CONTINUAR"))
+        it += [("jugar", "JUGAR"), ("opciones", "OPCIONES"), ("ayuda", "CÓMO JUGAR"),
+               ("stats", "ESTADÍSTICAS"), ("mods", "MODS"), ("creditos", "CRÉDITOS"), ("salir", "SALIR")]
+        return it
+
+    def act_menu(self, dt):
+        mm = self.mm
+        mm["t"] += dt; mm["tip_t"] += dt
+        if mm["tip_t"] > 10: mm["tip_t"] = 0.0; mm["tip_i"] = (mm["tip_i"] + 1) % len(TIPS)
+        mp = raton()
+        mover = abs(mp[0] - mm["mp"][0]) + abs(mp[1] - mm["mp"][1]) > 0.5
+        mm["mp"] = mp
+        items = self.mm_items()
+        mm["sel"] = int(clamp(mm["sel"], 0, len(items) - 1))
+        for i, (acc, _l) in enumerate(items):
+            r = mm["rects"].get(acc)
+            if r is not None and mover and mm["pant"] == "principal" and r.collidepoint(mp): mm["sel"] = i
+            tgt = 1.0 if (i == mm["sel"] and mm["pant"] == "principal") else 0.0
+            a = mm["anim"].get(acc, 0.0); mm["anim"][acc] = a + (tgt - a) * min(1.0, 14 * dt)
+        motas = mm["motas"]
+        while len(motas) < 46:
+            motas.append([random.uniform(0, ANCHO), random.uniform(0, ALTO), random.uniform(-6, 6),
+                          random.uniform(-16, -4), random.randrange(3)])
+        for m in motas:
+            m[0] += m[2] * dt; m[1] += m[3] * dt
+            if m[1] < -10: m[1] = ALTO + 10; m[0] = random.uniform(0, ANCHO)
+            if m[0] < -10 or m[0] > ANCHO + 10: m[0] = random.uniform(0, ANCHO)
+
+    def mm_activar(self, acc, payload=None):
+        mm = self.mm
+        if acc == "nav": acc, payload = payload, None
+        if acc != "salir" and acc != "borrar": mm["conf"] = None
+        if acc == "continuar":
+            if not self.cargar_partida(): self.mensaje("No se pudo cargar la partida", (255, 110, 95))
+        elif acc == "jugar": mm["pant"] = "jugar"; tocar("ok")
+        elif acc in ("opciones", "ayuda", "stats", "creditos"): mm["pant"] = acc; mm["pag"] = 0; tocar("ok")
+        elif acc == "mods": self.dev["abierta"] = True
+        elif acc == "salir":
+            if mm["conf"] == "salir": guardar_stats(); pygame.quit(); sys.exit()
+            mm["conf"] = "salir"; tocar("error")
+        elif acc == "volver": mm["pant"] = "principal"; mm["edit"] = False
+        elif acc == "modo": mm["modo"] = int(payload); tocar("ok")
+        elif acc == "dif": mm["dif"] = int(payload); tocar("ok")
+        elif acc == "sem_azar": mm["semilla"] = 0; mm["edit"] = False
+        elif acc == "sem_dado": mm["semilla"] = random.randrange(1, 1000000); mm["edit"] = False
+        elif acc == "sem_edit": mm["edit"] = True; mm["buf"] = ""
+        elif acc == "comenzar": self.nueva_partida()
+        elif acc == "op": self.mm_opcion(payload)
+        elif acc == "pag": mm["pag"] = int(clamp(mm["pag"] + payload, 0, len(HELP_PAGES) - 1)); tocar("ok")
+        elif acc == "borrar":
+            if mm["conf"] == "borrar":
+                for k in ("partidas", "victorias", "mejor_oleada", "muertes_total"): STATS[k] = 0
+                STATS["tiempo_total"] = 0.0; STATS["logros"] = []; guardar_stats(); mm["conf"] = None
+            else: mm["conf"] = "borrar"; tocar("error")
+
+    def mm_opcion(self, k):
+        if k in ("sonido", "suave", "sacudida", "vineta", "autoguardado", "objetivos"):
+            STATS[k] = not STATS.get(k, True)
+        elif k == "vol-": STATS["volumen"] = round(clamp(STATS.get("volumen", 0.8) - 0.1, 0.0, 1.0), 2)
+        elif k == "vol+": STATS["volumen"] = round(clamp(STATS.get("volumen", 0.8) + 0.1, 0.0, 1.0), 2)
+        elif k == "full": self.alternar_pantalla_completa(); return
+        guardar_stats(); tocar("ok")
+
+    def click_menu(self, pos):
+        mm = self.mm
+        for r, acc, payload in reversed(self.mm_hits):
+            if r.collidepoint(pos):
+                self.mm_activar(acc, payload); return
+        mm["conf"] = None
+        if mm["edit"]: mm["edit"] = False
+
+    def tecla_menu(self, k, uni):
+        mm = self.mm
+        if mm["edit"]:
+            if k in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                mm["semilla"] = int(mm["buf"]) if mm["buf"] else 0; mm["edit"] = False
+            elif k == pygame.K_ESCAPE: mm["edit"] = False
+            elif k == pygame.K_BACKSPACE: mm["buf"] = mm["buf"][:-1]
+            elif uni and uni.isdigit() and len(mm["buf"]) < 9: mm["buf"] += uni
+            return
+        if k == pygame.K_TAB: self.dev["abierta"] = True; return
+        if mm["pant"] == "principal":
+            items = self.mm_items()
+            if k in (pygame.K_UP, pygame.K_w): mm["sel"] = (mm["sel"] - 1) % len(items); tocar("mando")
+            elif k in (pygame.K_DOWN, pygame.K_s): mm["sel"] = (mm["sel"] + 1) % len(items); tocar("mando")
+            elif k in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_KP_ENTER):
+                self.mm_activar("nav", items[int(clamp(mm["sel"], 0, len(items) - 1))][0])
+            elif k == pygame.K_ESCAPE: mm["conf"] = None
+            return
+        if k == pygame.K_ESCAPE: self.mm_activar("volver"); return
+        if mm["pant"] == "jugar":
+            if k in (pygame.K_RETURN, pygame.K_KP_ENTER): self.nueva_partida()
+            elif k in (pygame.K_1, pygame.K_2, pygame.K_3): mm["dif"] = k - pygame.K_1
+            elif k in (pygame.K_LEFT, pygame.K_a): mm["modo"] = (mm["modo"] - 1) % 3
+            elif k in (pygame.K_RIGHT, pygame.K_d): mm["modo"] = (mm["modo"] + 1) % 3
+        elif mm["pant"] == "ayuda":
+            if k in (pygame.K_LEFT, pygame.K_a): self.mm_activar("pag", -1)
+            elif k in (pygame.K_RIGHT, pygame.K_d): self.mm_activar("pag", 1)
+
+    # ------------------------------------------------ menú principal: dibujo
+    def _crear_fondo_menu(self):
+        s = pygame.Surface((ANCHO, ALTO), pygame.SRCALPHA)
+        for x in range(0, 620):
+            a = int(232 * (1 - x / 620) ** 1.25)
+            pygame.draw.line(s, (8, 10, 16, a), (x, 0), (x, ALTO))
+        for y in range(ALTO - 70, ALTO):
+            a = int(150 * (y - (ALTO - 70)) / 70)
+            pygame.draw.line(s, (6, 8, 12, a), (0, y), (ANCHO, y))
+        for y in range(0, 60):
+            pygame.draw.line(s, (6, 8, 12, int(110 * (1 - y / 60))), (0, y), (ANCHO, y))
+        return s
+
+    def _crear_logo(self):
+        f = fuente(76, False, True)
+        a = f.render("NOVA", True, (240, 244, 252)); b = f.render("CORE", True, AMBAR)
+        w = a.get_width() + 20 + b.get_width(); h = a.get_height()
+        s = pygame.Surface((w + 60, h + 60), pygame.SRCALPHA)
+        s.blit(a, (30, 30)); s.blit(b, (30 + a.get_width() + 20, 30))
+        peq = pygame.transform.smoothscale(s, (max(1, s.get_width() // 6), max(1, s.get_height() // 6)))
+        glow = pygame.transform.smoothscale(peq, s.get_size())
+        base = pygame.Surface(s.get_size(), pygame.SRCALPHA)
+        glow.set_alpha(110)
+        base.blit(glow, (0, 0))
+        base.blit(s, (0, 0))
+        return base
+
+    def _icono_menu(self, surf, acc, cx, cy, col):
+        if acc in ("jugar", "continuar"):
+            pygame.draw.polygon(surf, col, [(cx - 5, cy - 8), (cx + 9, cy), (cx - 5, cy + 8)])
+            if acc == "continuar": pygame.draw.line(surf, col, (cx - 10, cy - 8), (cx - 10, cy + 8), 2)
+        elif acc == "opciones":
+            pygame.draw.circle(surf, col, (cx, cy), 6, 2)
+            for i in range(8):
+                a = i * math.tau / 8
+                pygame.draw.line(surf, col, (cx + math.cos(a) * 7, cy + math.sin(a) * 7),
+                                 (cx + math.cos(a) * 10, cy + math.sin(a) * 10), 2)
+        elif acc == "ayuda":
+            txt(surf, "?", cx, cy, 22, col, "center", bold=True)
+        elif acc == "stats":
+            for i, hh in enumerate((6, 11, 16)):
+                pygame.draw.rect(surf, col, (cx - 10 + i * 7, cy + 8 - hh, 5, hh))
+        elif acc == "mods":
+            pygame.draw.rect(surf, col, (cx - 8, cy - 8, 16, 16), 2, border_radius=3)
+            pygame.draw.line(surf, col, (cx - 4, cy), (cx + 4, cy), 2)
+            pygame.draw.line(surf, col, (cx, cy - 4), (cx, cy + 4), 2)
+        elif acc == "creditos":
+            pygame.draw.circle(surf, col, (cx, cy), 9, 2)
+            pygame.draw.line(surf, col, (cx, cy - 1), (cx, cy + 5), 2)
+            pygame.draw.circle(surf, col, (cx, cy - 4), 1)
+        elif acc == "salir":
+            pygame.draw.arc(surf, col, (cx - 8, cy - 7, 16, 16), math.pi / 2 + 0.6,
+                            math.pi / 2 - 0.6 + math.tau, 2)
+            pygame.draw.line(surf, col, (cx, cy - 10), (cx, cy), 2)
+
+    def mm_boton(self, surf, rect, texto, acc, payload=None, activo=False, peligro=False,
+                 tam=18, desactivado=False):
+        mp = raton()
+        hover = rect.collidepoint(mp) and not desactivado
+        if desactivado: fondo, borde, col = (24, 26, 32), (52, 56, 66), (90, 96, 110)
+        elif activo: fondo, borde, col = (72, 62, 38), AMBAR, (255, 240, 215)
+        elif peligro and hover: fondo, borde, col = (90, 42, 42), (255, 120, 100), (255, 230, 225)
+        elif hover: fondo, borde, col = (52, 58, 76), (150, 160, 190), (245, 248, 255)
+        else: fondo, borde, col = (30, 34, 44), (80, 88, 104), (200, 206, 218)
+        pygame.draw.rect(surf, fondo, rect, border_radius=5)
+        pygame.draw.rect(surf, borde, rect, 2 if activo else 1, border_radius=5)
+        txt(surf, texto, rect.centerx, rect.centery, tam, col, "center", bold=activo or hover)
+        if not desactivado: self.mm_hits.append((rect, acc, payload))
+
+    def dibujar_menu_principal(self, surf):
+        mm = self.mm; self.mm_hits = []; mp = raton()
+        if self.mm_fondo is None: self.mm_fondo = self._crear_fondo_menu()
+        if self.mm_logo is None: self.mm_logo = self._crear_logo()
+        surf.blit(self.mm_fondo, (0, 0))
+        for m in mm["motas"]: dib_brillo(surf, m[0], m[1], MOTA_COL[m[4]], 7)
+        surf.blit(self.mm_logo, (10, 14))
+        txt(surf, "EXPANSIÓN .IO  ·  v" + VERSION.split("-")[0], 44, 132, 17, (176, 154, 120))
+        pygame.draw.line(surf, AMBAR, (44, 160), (336, 160), 2)
+        items = self.mm_items(); mm["rects"] = {}
+        y0 = 184
+        paso = int(clamp((ALTO - 90 - y0) // max(1, len(items)), 40, 58))
+        for i, (acc, lab) in enumerate(items):
+            a = mm["anim"].get(acc, 0.0)
+            r = pygame.Rect(40 + int(14 * a), y0 + i * paso, 312, paso - 8)
+            mm["rects"][acc] = r
+            activo = (mm["pant"] == acc) or (mm["pant"] == "principal" and False)
+            fondo = (int(20 + 62 * a), int(22 + 46 * a), int(30 + 4 * a))
+            pygame.draw.rect(surf, fondo, r, border_radius=5)
+            borde = (int(66 + 189 * a), int(72 + 114 * a), int(88 + 4 * a))
+            if activo: borde = AMBAR
+            pygame.draw.rect(surf, borde, r, 1, border_radius=5)
+            if a > 0.03 or activo:
+                pygame.draw.rect(surf, AMBAR, (r.x, r.y + 3, 4, r.h - 6), border_radius=2)
+            col = (int(170 + 85 * a), int(176 + 70 * a), int(190 + 30 * a)) if not activo else (255, 235, 200)
+            self._icono_menu(surf, acc, r.x + 28, r.centery, col)
+            if acc == "salir" and mm["conf"] == "salir":
+                lab = "¿SALIR? CLIC DE NUEVO"; col = (255, 140, 120)
+            if acc == "continuar" and self.save_info:
+                txt(surf, "oleada %d · %s" % (self.save_info.get("oleada", 0), self.save_info.get("fecha", "")),
+                    r.right - 10, r.centery, 13, (150, 158, 172), "midright")
+            txt(surf, lab, r.x + 54, r.centery, 20, col, "midleft", bold=(a > 0.5 or activo))
+            self.mm_hits.append((r, "nav", acc))
+        nmods = sum(1 for m in (GESTOR.mods if GESTOR else []) if m.habilitado)
+        txt(surf, "F11 pantalla completa · TAB mods (%d activos) · Esc: volver" % nmods,
+            44, ALTO - 28, 14, (130, 140, 158))
+        if mm["pant"] == "principal": self._mm_cards(surf)
+        else:
+            P = pygame.Rect(410, 44, ANCHO - 450, ALTO - 88)
+            caja(surf, P.x, P.y, P.w, P.h, alfa=232)
+            self.mm_boton(surf, pygame.Rect(P.right - 170, P.y + 14, 154, 34), "< VOLVER  [Esc]", "volver", tam=15)
+            {"jugar": self._mm_jugar, "opciones": self._mm_opciones, "ayuda": self._mm_ayuda,
+             "stats": self._mm_stats, "creditos": self._mm_creditos}[mm["pant"]](surf, P)
+
+    def _mm_cards(self, surf):
+        mm = self.mm
+        x = ANCHO - 444; w = 404; y = 44
+        caja(surf, x, y, w, 118, alfa=215)
+        txt(surf, "CONSEJO", x + 14, y + 10, 14, AMBAR, bold=True)
+        parrafo(surf, TIPS[mm["tip_i"] % len(TIPS)], x + 14, y + 34, w - 28, 16, (222, 228, 238))
+        y += 132
+        caja(surf, x, y, w, 150, alfa=215)
+        txt(surf, "TU PROGRESO", x + 14, y + 10, 14, AMBAR, bold=True)
+        th = int(STATS.get("tiempo_total", 0) // 3600); tm = int(STATS.get("tiempo_total", 0) % 3600 // 60)
+        filas = [("Partidas", str(STATS["partidas"])), ("Victorias", str(STATS["victorias"])),
+                 ("Mejor oleada", str(STATS["mejor_oleada"])),
+                 ("Bajas totales", str(STATS.get("muertes_total", 0))),
+                 ("Tiempo jugado", "%dh %02dm" % (th, tm)),
+                 ("Logros", "%d/%d" % (len(STATS.get("logros", [])), len(LOGROS)))]
+        for i, (k, v) in enumerate(filas):
+            yy = y + 36 + i * 17
+            txt(surf, k, x + 16, yy, 15, (160, 168, 182))
+            txt(surf, v, x + w - 16, yy, 15, (235, 240, 250), "topright", bold=True)
+        y += 164
+        caja(surf, x, y, w, 34 + len(NOVEDADES) * 22, alfa=215)
+        txt(surf, "NOVEDADES v%s" % VERSION.split("-")[0], x + 14, y + 10, 14, AMBAR, bold=True)
+        for i, n in enumerate(NOVEDADES):
+            pygame.draw.rect(surf, AMBAR, (x + 16, y + 40 + i * 22, 5, 5))
+            txt(surf, recortar(n, 14, w - 50), x + 30, y + 35 + i * 22, 14, (205, 210, 220))
+
+    def _mm_jugar(self, surf, P):
+        mm = self.mm; mp = raton()
+        x0 = P.x + 28; w = P.w - 56
+        txt(surf, "NUEVA PARTIDA", x0, P.y + 16, 30, AMBAR, bold=True)
+        y = P.y + 70
+        txt(surf, "MODO DE JUEGO", x0, y, 14, (150, 158, 172), bold=True); y += 24
+        cw = (w - 28) // 3; ch = 126
+        for i, (nom, desc) in enumerate(MODOS):
+            r = pygame.Rect(x0 + i * (cw + 14), y, cw, ch)
+            sel = mm["modo"] == i; hov = r.collidepoint(mp)
+            pygame.draw.rect(surf, (66, 58, 36) if sel else (44, 50, 66) if hov else (28, 32, 42), r, border_radius=6)
+            pygame.draw.rect(surf, AMBAR if sel else (110, 118, 140) if hov else (70, 76, 92), r,
+                             2 if sel else 1, border_radius=6)
+            txt(surf, nom.upper(), r.x + 14, r.y + 10, 20, (255, 240, 215) if sel else (214, 220, 232), bold=True)
+            parrafo(surf, desc, r.x + 14, r.y + 40, r.w - 28, 14, (176, 184, 198))
+            self.mm_hits.append((r, "modo", i))
+        y += ch + 22
+        txt(surf, "DIFICULTAD", x0, y, 14, (150, 158, 172), bold=True); y += 24
+        for i, (nom, _a, _b) in enumerate(DIFICULTADES):
+            self.mm_boton(surf, pygame.Rect(x0 + i * 164, y, 150, 38), "%d · %s" % (i + 1, nom), "dif", i,
+                          activo=(mm["dif"] == i))
+        txt(surf, DIF_DESC[mm["dif"]], x0 + 3 * 164 + 8, y + 19, 14, (176, 184, 198), "midleft")
+        y += 62
+        txt(surf, "MUNDO", x0, y, 14, (150, 158, 172), bold=True); y += 24
+        campo = pygame.Rect(x0, y, 250, 38)
+        pygame.draw.rect(surf, (20, 22, 30), campo, border_radius=5)
+        pygame.draw.rect(surf, AMBAR if mm["edit"] else (80, 88, 104), campo, 1, border_radius=5)
+        if mm["edit"]:
+            cur = "|" if int(self.tiempo * 2.5) % 2 == 0 else " "
+            txt(surf, "Semilla: " + mm["buf"] + cur, campo.x + 12, campo.centery, 17, (255, 240, 215), "midleft")
+        else:
+            txt(surf, "Semilla: " + (str(mm["semilla"]) if mm["semilla"] else "ALEATORIA"),
+                campo.x + 12, campo.centery, 17, (220, 226, 238), "midleft")
+        self.mm_hits.append((campo, "sem_edit", None))
+        self.mm_boton(surf, pygame.Rect(campo.right + 12, y, 130, 38), "Aleatoria", "sem_azar", tam=15)
+        self.mm_boton(surf, pygame.Rect(campo.right + 150, y, 130, 38), "Dado", "sem_dado", tam=15)
+        txt(surf, "Misma semilla = mismo mapa. Haz clic en el campo y escribe números.",
+            x0, y + 48, 13, (130, 140, 158))
+        self.mm_boton(surf, pygame.Rect(P.centerx - 160, P.bottom - 72, 320, 52), "COMENZAR  [Enter]",
+                      "comenzar", activo=True, tam=22)
+
+    def _mm_opciones(self, surf, P):
+        x0 = P.x + 28; w = P.w - 56
+        txt(surf, "OPCIONES", x0, P.y + 16, 30, AMBAR, bold=True)
+        filas = [("Sonido", "sonido", "bool"), ("Volumen", "vol", "vol"),
+                 ("Pantalla completa  [F11]", "full", "full"),
+                 ("Suavizado de imagen al escalar la ventana", "suave", "bool"),
+                 ("Sacudida de cámara", "sacudida", "bool"),
+                 ("Viñeta (bordes oscuros)", "vineta", "bool"),
+                 ("Autoguardado (entre oleadas y al salir)", "autoguardado", "bool"),
+                 ("Mostrar objetivos guiados", "objetivos", "bool")]
+        y = P.y + 78
+        for lab, key, tipo in filas:
+            pygame.draw.line(surf, (50, 56, 70), (x0, y + 40), (x0 + w, y + 40), 1)
+            txt(surf, lab, x0 + 6, y + 20, 18, (214, 220, 232), "midleft")
+            xr = x0 + w - 6
+            if tipo == "vol":
+                vol = STATS.get("volumen", 0.8)
+                self.mm_boton(surf, pygame.Rect(xr - 40, y + 4, 40, 32), "+", "op", "vol+")
+                barra = pygame.Rect(xr - 200, y + 14, 150, 12)
+                pygame.draw.rect(surf, (30, 34, 44), barra, border_radius=3)
+                pygame.draw.rect(surf, AMBAR, (barra.x, barra.y, int(barra.w * vol), barra.h), border_radius=3)
+                pygame.draw.rect(surf, (90, 98, 118), barra, 1, border_radius=3)
+                txt(surf, "%d%%" % round(vol * 100), barra.centerx, barra.y - 8, 12, (170, 178, 192), "center")
+                self.mm_boton(surf, pygame.Rect(xr - 250, y + 4, 40, 32), "-", "op", "vol-")
+            else:
+                val = self.pantalla_completa if tipo == "full" else STATS.get(key, True)
+                self.mm_boton(surf, pygame.Rect(xr - 110, y + 4, 110, 32), "SÍ" if val else "NO", "op", key,
+                              activo=bool(val), tam=16)
+            y += 46
+        y += 14
+        conf = self.mm["conf"] == "borrar"
+        self.mm_boton(surf, pygame.Rect(x0, y, 340, 38),
+                      "¿Seguro? Clic de nuevo para borrar" if conf else "Reiniciar estadísticas y logros",
+                      "borrar", peligro=True, tam=15)
+        txt(surf, "Los cambios se guardan al instante.", x0 + 360, y + 19, 13, (130, 140, 158), "midleft")
+
+    def _mm_ayuda(self, surf, P):
+        mm = self.mm
+        x0 = P.x + 28; w = P.w - 56
+        txt(surf, "CÓMO JUGAR", x0, P.y + 16, 30, AMBAR, bold=True)
+        tit, lineas = HELP_PAGES[mm["pag"]]
+        txt(surf, "%d/%d · %s" % (mm["pag"] + 1, len(HELP_PAGES), tit), x0, P.y + 66, 20, (235, 240, 250), bold=True)
+        y = P.y + 104
+        for l in lineas:
+            pygame.draw.rect(surf, AMBAR, (x0 + 2, y + 8, 6, 6))
+            y = parrafo(surf, l, x0 + 20, y, w - 24, 17, (210, 216, 228)) + 10
+        self.mm_boton(surf, pygame.Rect(x0, P.bottom - 64, 150, 40), "< Anterior", "pag", -1,
+                      desactivado=(mm["pag"] == 0), tam=16)
+        self.mm_boton(surf, pygame.Rect(x0 + 164, P.bottom - 64, 150, 40), "Siguiente >", "pag", 1,
+                      desactivado=(mm["pag"] == len(HELP_PAGES) - 1), tam=16)
+        txt(surf, "Flechas izquierda/derecha para cambiar de página", x0 + 340, P.bottom - 44, 14,
+            (130, 140, 158), "midleft")
+
+    def _mm_stats(self, surf, P):
+        x0 = P.x + 28; w = P.w - 56
+        txt(surf, "ESTADÍSTICAS Y LOGROS", x0, P.y + 16, 30, AMBAR, bold=True)
+        th = int(STATS.get("tiempo_total", 0) // 3600); tm = int(STATS.get("tiempo_total", 0) % 3600 // 60)
+        filas = [("Partidas jugadas", STATS["partidas"]), ("Victorias", STATS["victorias"]),
+                 ("Mejor oleada", STATS["mejor_oleada"]), ("Bajas totales", STATS.get("muertes_total", 0)),
+                 ("Tiempo jugado", "%dh %02dm" % (th, tm)),
+                 ("Logros", "%d/%d" % (len(STATS.get("logros", [])), len(LOGROS)))]
+        y = P.y + 72
+        for k, v in filas:
+            txt(surf, k, x0, y, 17, (170, 178, 192))
+            txt(surf, str(v), x0 + 230, y, 17, (240, 244, 252), "topright", bold=True)
+            y += 28
+        gx = x0 + 280; gw = w - 280; cw = (gw - 12) // 2
+        txt(surf, "LOGROS", gx, P.y + 72, 14, (150, 158, 172), bold=True)
+        for i, (lid, nom, desc, _f) in enumerate(LOGROS):
+            col, fila = i % 2, i // 2
+            r = pygame.Rect(gx + col * (cw + 12), P.y + 96 + fila * 62, cw, 54)
+            ok = lid in STATS.get("logros", [])
+            pygame.draw.rect(surf, (52, 46, 30) if ok else (24, 27, 35), r, border_radius=5)
+            pygame.draw.rect(surf, AMBAR if ok else (58, 64, 78), r, 1, border_radius=5)
+            pygame.draw.circle(surf, AMBAR if ok else (60, 66, 80), (r.x + 24, r.centery), 12, 0 if ok else 2)
+            if ok:
+                pygame.draw.line(surf, (30, 24, 10), (r.x + 18, r.centery), (r.x + 22, r.centery + 5), 3)
+                pygame.draw.line(surf, (30, 24, 10), (r.x + 22, r.centery + 5), (r.x + 31, r.centery - 5), 3)
+            txt(surf, nom, r.x + 46, r.y + 8, 16, (255, 236, 200) if ok else (130, 138, 152), bold=True)
+            txt(surf, recortar(desc, 13, r.w - 56), r.x + 46, r.y + 30, 13, (176, 184, 198) if ok else (100, 108, 122))
+
+    def _mm_creditos(self, surf, P):
+        x0 = P.x + 28; w = P.w - 56
+        txt(surf, "CRÉDITOS", x0, P.y + 16, 30, AMBAR, bold=True)
+        y = P.y + 76
+        for t, c, tam in (("NOVA CORE", AMBAR, 34), ("Expansión .io · v" + VERSION.split("-")[0], (200, 190, 170), 18),
+                          ("", None, 10),
+                          ("Juego de estrategia, defensa y fábricas estilo Mindustry", (214, 220, 232), 18),
+                          ("Hecho en Python con pygame", (214, 220, 232), 18),
+                          ("", None, 10),
+                          ("Sistema de mods: carpeta «mods» junto al juego (TAB o botón MODS).", (176, 184, 198), 16),
+                          ("Partida y ajustes se guardan junto al ejecutable.", (176, 184, 198), 16),
+                          ("", None, 10),
+                          ("Carpeta de datos:", (150, 158, 172), 14), (BASE_DIR, (190, 198, 212), 14)):
+            if c: txt(surf, recortar(t, tam, w), x0, y, tam, c, bold=(tam >= 30))
+            y += tam + 10
+
+    # ------------------------------------------------ pausa, intro y pantallas finales
     def click_pausa(self, pos):
         if self.ayuda: self.ayuda = False; return
         for r, acc in self.pausa_hits:
             if r.collidepoint(pos):
-                if acc in ("reiniciar", "salir") and self.conf != acc:
+                if acc in ("menu", "salir") and self.conf != acc:
                     self.conf = acc; tocar("error"); return
                 self.conf = None
                 if acc == "continuar": self.pausa = False
                 elif acc == "ayuda": self.ayuda = True
-                elif acc == "sonido":
-                    STATS["sonido"] = not STATS["sonido"]; guardar_stats(); tocar("ok")
-                elif acc == "reiniciar": self.reiniciar()
-                elif acc == "salir": pygame.quit(); sys.exit()
+                elif acc == "sonido": self.mm_opcion("sonido")
+                elif acc in ("vol-", "vol+"): self.mm_opcion(acc)
+                elif acc == "guardar": self.guardar_partida()
+                elif acc == "menu": self.pausa = False; self.ir_al_menu()
+                elif acc == "salir":
+                    if self.estado == "jugando" and STATS.get("autoguardado", True): self.guardar_partida(auto=True)
+                    guardar_stats(); pygame.quit(); sys.exit()
                 return
         self.conf = None
+
+    def click_fin(self, pos):
+        for r, acc in self.fin_hits:
+            if r.collidepoint(pos):
+                if acc == "reintentar": self.pantalla_carga("Reintentando..."); self.reiniciar(self.semilla)
+                elif acc == "nueva": self.pantalla_carga("Generando mundo..."); self.reiniciar()
+                elif acc == "menu": self.ir_al_menu()
+                return
 
     # ------------------------------------------------ economía / árbol
     def puede_pagar(self, costo):
@@ -1618,14 +2540,28 @@ class Juego:
         self.oleada += 1; n = self.oleada
         bolsa = ["drone"] * 6
         if n >= 2: bolsa += ["veloz"] * 3
-        if n >= 4: bolsa += ["escupidor"] * 3
-        if n >= 5: bolsa += ["tanque"] * 2
-        if n >= 6: bolsa += ["avispa"] * 3
         if n >= 3: bolsa += ["kamikaze"] * 2
+        if n >= 4: bolsa += ["escupidor"] * 3
+        if n >= 5: bolsa += ["tanque"] * 2 + ["sanador"] * 2
+        if n >= 6: bolsa += ["avispa"] * 3 + ["ariete"] * 2
         if n >= 7: bolsa += ["artillero"] * 2
-        self.pendientes = [random.choice(bolsa) for _ in range(6 + 4 * n)]
+        if n >= 8: bolsa += ["bombardero"] * 2
+        # eventos de oleada (a partir de la 3): modifican la composición o el entorno
+        self.evento = None
+        if n >= 3 and random.random() < 0.38:
+            self.evento = random.choice(["meteoros", "enjambre", "asedio"] if n >= 6 else ["meteoros", "enjambre"])
+        cant = min(6 + 4 * n, 90)
+        self.pendientes = [random.choice(bolsa) for _ in range(cant)]
+        if self.evento == "enjambre":
+            self.pendientes += ["veloz"] * (4 + n) + (["avispa"] * 3 if n >= 6 else [])
+        elif self.evento == "asedio":
+            self.pendientes += ["ariete"] * 2 + ["artillero"] * 2 + ["sanador"] * 2
+        random.shuffle(self.pendientes)
         if n == 5 or n == 8: self.pendientes.append("bruto")
-        if n == 10: self.pendientes += ["bruto", "bruto"]
+        if n == 10: self.pendientes += ["bruto", "titan"]
+        if n > 10:
+            if n % 5 == 0: self.pendientes += ["bruto"] * (n // 10)
+            if n % 10 == 0: self.pendientes += ["titan"] * (n // 10)
         k = 1 if n < 4 else 2 if n < 8 else 3
         self.bordes = []
         for _ in range(60):
@@ -1637,10 +2573,13 @@ class Juego:
         if not self.bordes:
             tx, ty = random.choice(self.zona_spawn); self.bordes = [(tx * TILE + 16, ty * TILE + 16)]
         k = len(self.bordes)
-        self.t_spawn = 0.0; self.oleada_activa = True
-        self.banner = {"texto": "OLEADA %d" % n,
-                       "sub": "%d hostiles · %d frentes" % (len(self.pendientes), k), "t": 3.0}
+        self.t_spawn = 0.0; self.oleada_activa = True; self.t_meteoro = 3.0
+        nombre_ev = {"meteoros": "LLUVIA DE METEOROS", "enjambre": "ENJAMBRE", "asedio": "FUERZAS DE ASEDIO"}
+        sub = "%d hostiles · %d frentes" % (len(self.pendientes), k)
+        if self.evento: sub += " · " + nombre_ev[self.evento]
+        self.banner = {"texto": "OLEADA %d" % n, "sub": sub, "t": 3.0}
         self.mensaje("¡OLEADA %d ENTRANTE!" % n, (255, 120, 90)); tocar("oleada")
+        if self.evento: self.mensaje("Evento: " + nombre_ev[self.evento].capitalize(), (255, 200, 110))
         mod_ev("al_oleada", n)
 
     def spawnear(self, tipo, x=None, y=None):
@@ -1659,7 +2598,25 @@ class Juego:
                 x, y = bx, by
         self.enemigos.append(Enemigo(tipo, x, y, max(1, self.oleada), self.dif_mult))
 
+    def act_meteoros(self, dt):
+        self.t_meteoro -= dt
+        if self.t_meteoro > 0: return
+        self.t_meteoro = random.uniform(1.0, 2.0)
+        if self.edificios and random.random() < 0.7:
+            ed = random.choice(list(self.edificios.values()))
+            x = ed.x + random.uniform(-40, 40); y = ed.y + random.uniform(-40, 40)
+        else:
+            x = self.nucleo_x + random.uniform(-260, 260); y = self.nucleo_y + random.uniform(-260, 260)
+        for e in self.edificios.values():
+            if (e.x - x) ** 2 + (e.y - y) ** 2 <= 46 * 46: e.hp -= 45
+        for a in self.aliados:
+            if (a.x - x) ** 2 + (a.y - y) ** 2 <= 40 * 40: a.hp -= 25
+        for e in self.enemigos:
+            if (e.x - x) ** 2 + (e.y - y) ** 2 <= 40 * 40: e.hp -= 25
+        self.explosion(x, y, 46); self.shake = max(self.shake, 1.5)
+
     def act_oleadas(self, dt):
+        if self.oleada_activa and self.evento == "meteoros": self.act_meteoros(dt)
         if self.oleada_activa:
             if self.pendientes:
                 self.t_spawn -= dt
@@ -1668,13 +2625,14 @@ class Juego:
             elif not self.enemigos:
                 self.oleada_activa = False
                 self.mensaje("¡Oleada %d superada!" % self.oleada, (130, 255, 150))
-                if self.oleada >= MAX_OLEADAS:
+                if self.max_ol and self.oleada >= self.max_ol:
                     self.estado = "victoria"; self.registrar_fin(True); mod_ev("al_fin", True)
                 else:
                     self.timer_oleada = self.t_oleada_base
+                    if STATS.get("autoguardado", True) and not MODO_DEMO[0]: self.guardar_partida(auto=True)
         else:
-            self.timer_oleada -= dt
-            if self.timer_oleada <= 10.5 < self.timer_oleada + dt:
+            if not self.sandbox: self.timer_oleada -= dt
+            if self.timer_oleada <= 10.5 < self.timer_oleada + dt and not self.sandbox:
                 self.mensaje("Oleada %d en 10 segundos..." % (self.oleada + 1), (255, 200, 120))
             if self.timer_oleada <= 0: self.lanzar_oleada()
 
@@ -1720,6 +2678,7 @@ class Juego:
             e.en_pared = False
 
     def mover(self, e, dx, dy, dt, vel):
+        if getattr(e, "lento", 0) > 0: vel *= 0.45
         nx = clamp(e.x + dx * vel * dt, 10, MUNDO_W - 10)
         ny = clamp(e.y + dy * vel * dt, 10, MUNDO_H - 10)
         if getattr(e, "aire", False):
@@ -1927,15 +2886,74 @@ class Juego:
             else:
                 ed.timer = cfg["tproc"]; ed.falta = True
 
-    def act_torreta(self, ed, cfg, dt):
+    def prioridad_objetivo(self, e, ed, cfg):
+        """Puntuación (menor = mejor): cercanía, con preferencia por sanadores, kamikazes, jefes y rematar."""
+        d2 = (e.x - ed.x) ** 2 + (e.y - ed.y) ** 2
+        f = 1.0
+        if e.comp == "apoyo": f *= 0.45
+        elif e.kamikaze: f *= 0.6
+        elif e.comp == "ranged": f *= 0.8
+        if e.hp <= cfg["dano"] * 1.5: f *= 0.7
+        dn = (e.x - self.nucleo_x) ** 2 + (e.y - self.nucleo_y) ** 2
+        if dn < 220 * 220: f *= 0.6
+        return d2 * f
+
+    def act_torreta_esp(self, ed, cfg, dt):
+        """Cryo (pulso que ralentiza) e Ignis (lanzallamas en cono)."""
+        ed.falta = False; ed.timer -= dt
         r2 = cfg["rango"] ** 2
-        mejor, md = None, r2
+        en = [e for e in self.enemigos if (e.x - ed.x) ** 2 + (e.y - ed.y) ** 2 <= r2]
+        if not en: return
+        if "llama" in cfg:
+            n = min(en, key=lambda e: (e.x - ed.x) ** 2 + (e.y - ed.y) ** 2)
+            obj = math.atan2(n.y - ed.y, n.x - ed.x)
+            ed.ang += dif_ang(ed.ang, obj) * min(1.0, 12 * dt)
+        if ed.timer > 0: return
+        mun = cfg["municion"]
+        if self.nucleo.get(mun, 0) <= 0:
+            ed.falta = True; ed.timer = 0.25
+            if self.alertas["municion"] <= 0:
+                self.alertas["municion"] = 12.0
+                self.mensaje("¡%s sin munición! Falta %s en el núcleo" %
+                             (cfg["nombre"], RES_INFO[mun]["nombre"]), (255, 190, 90))
+            return
+        self.nucleo[mun] -= 1; ed.timer = cfg["cadencia"]; ed.retro = 4.0
+        if "frio" in cfg:
+            for e in en:
+                e.hp -= cfg["dano"]; e.lento = cfg["frio"]; e.flash = 0.06
+            for i in range(14):
+                a = i * math.tau / 14
+                self.particulas.append(Particula(ed.x, ed.y, math.cos(a) * cfg["rango"] * 1.3,
+                                                 math.sin(a) * cfg["rango"] * 1.3, 0.45,
+                                                 (150, 215, 255), 3))
+        else:
+            for e in en:
+                a = math.atan2(e.y - ed.y, e.x - ed.x)
+                if abs(dif_ang(ed.ang, a)) < 0.5:
+                    e.hp -= cfg["dano"]; e.flash = 0.06
+            for _ in range(3):
+                a = ed.ang + random.uniform(-0.4, 0.4); v = random.uniform(140, 260)
+                self.particulas.append(Particula(ed.x + math.cos(ed.ang) * 14, ed.y + math.sin(ed.ang) * 14,
+                                                 math.cos(a) * v, math.sin(a) * v, random.uniform(0.2, 0.4),
+                                                 random.choice([(255, 170, 70), (255, 110, 50), (255, 220, 130)]),
+                                                 random.randint(3, 5)))
+
+    def act_torreta(self, ed, cfg, dt):
+        if "frio" in cfg or "llama" in cfg:
+            self.act_torreta_esp(ed, cfg, dt); return
+        r2 = cfg["rango"] ** 2
+        mejor, md = None, None
         for e in self.enemigos:
-            d2 = (e.x - ed.x) ** 2 + (e.y - ed.y) ** 2
-            if d2 <= md: md, mejor = d2, e
+            if (e.x - ed.x) ** 2 + (e.y - ed.y) ** 2 > r2: continue
+            p = self.prioridad_objetivo(e, ed, cfg)
+            if md is None or p < md: md, mejor = p, e
         ed.falta = False; ed.timer -= dt
         if mejor is None: return
-        objetivo = math.atan2(mejor.y - ed.y, mejor.x - ed.x)
+        # predicción de la posición (los proyectiles viajan a ~470 px/s)
+        dist = math.hypot(mejor.x - ed.x, mejor.y - ed.y)
+        t = dist / 470.0 if not cfg.get("arco") else 0.0
+        px_, py_ = mejor.x + mejor.vx * t, mejor.y + mejor.vy * t
+        objetivo = math.atan2(py_ - ed.y, px_ - ed.x)
         ed.ang += dif_ang(ed.ang, objetivo) * min(1.0, 10 * dt)
         if abs(dif_ang(ed.ang, objetivo)) > 0.35 or ed.timer > 0: return
         if self.nucleo.get(cfg["municion"], 0) > 0:
@@ -1946,7 +2964,7 @@ class Juego:
             if cfg.get("arco"):
                 cand = sorted((e for e in self.enemigos
                                if (e.x - ed.x) ** 2 + (e.y - ed.y) ** 2 <= r2),
-                              key=lambda e: (e.x - ed.x) ** 2 + (e.y - ed.y) ** 2)[:cfg["arco"]]
+                              key=lambda e: (e.x - mejor.x) ** 2 + (e.y - mejor.y) ** 2)[:cfg["arco"]]
                 px, py = bx, by
                 for e in cand:
                     e.hp -= cfg["dano"]; e.flash = 0.1
@@ -2046,6 +3064,9 @@ class Juego:
             elif "lineas" in cfg: self.act_puesto(ed, cfg, dt)
             elif "tier" in cfg: self.act_mejora(ed, cfg, dt)
             elif "reparar" in cfg: self.act_reparador(ed, cfg, dt)
+            elif "domo" in cfg:
+                ed.flash_esc = max(0.0, ed.flash_esc - dt * 3)
+                ed.escudo = min(cfg["domo"]["escudo"], ed.escudo + cfg["domo"]["regen"] * dt)
         for k in list(self.edificios.keys()):
             ed = self.edificios[k]
             if ed.hp <= 0:
@@ -2058,6 +3079,7 @@ class Juego:
         ang = math.atan2(objetivo.y - u.y, objetivo.x - u.x)
         u.ang = ang; u.cd = u.cad
         area = 30 + 8 * (u.tier - 4) if (u.linea == "gt" and u.tier >= 4) else 0
+        if u.linea == "gc": area = 36 + 9 * u.tier
         bx = u.x + math.cos(ang) * (u.radio + 4); by = u.y + math.sin(ang) * (u.radio + 4)
         self.balas.append(Bala(bx, by, ang, 500, u.dano, u.color, area=area, r=3 + u.tier // 2))
         if u.linea == "at" and u.tier >= 5:
@@ -2065,9 +3087,21 @@ class Juego:
             self.balas.append(Bala(bx + px, by + py, ang, 500, u.dano * 0.6, u.color))
         self.chispas(bx, by, u.color, 2, 60)
 
+    def amenaza_cerca(self, u, r):
+        r2 = r * r; n = None; md = r2
+        for e in self.enemigos:
+            d2 = (e.x - u.x) ** 2 + (e.y - u.y) ** 2
+            if d2 < md: md, n = d2, e
+        return n
+
     def act_aliado(self, u, dt):
         u.cd -= dt; u.fase += dt * 4; u.heal_obj = None
         u.px, u.py = u.x, u.y
+        frac = u.hp / u.hpmax
+        # retirada: con poca vida se vuelve hacia el núcleo (o reparadores) hasta recuperarse
+        if self.postura != 3:
+            if frac < 0.28 and not u.retira and u.clase == "ataque": u.retira = True
+            elif u.retira and frac > 0.65: u.retira = False
         if u.clase == "apoyo":
             mejor, mf, mx, my = None, 1.0, 0, 0
             for o in self.aliados:
@@ -2090,12 +3124,25 @@ class Juego:
                 u.heal_obj = (mx, my)
                 if random.random() < dt * 6:
                     self.chispas(mx, my, (110, 230, 140), 1, 40)
+            # huye de los enemigos cercanos, manteniéndose cerca del grupo
+            amen = self.amenaza_cerca(u, 95)
+            if amen is not None and not u.orden:
+                d = math.hypot(u.x - amen.x, u.y - amen.y) or 1.0
+                self.mover(u, (u.x - amen.x) / d, (u.y - amen.y) / d, dt, u.vel)
+                return
             if u.orden:
                 if math.hypot(u.orden["x"] - u.x, u.orden["y"] - u.y) > 30:
                     self.ir_hacia(u, u.orden["x"], u.orden["y"], dt)
             else:
+                # sigue al aliado de ataque herido más cercano; si no hay, a ti o al núcleo
                 cx, cy = (self.unidad.x, self.unidad.y) if not self.unidad.muerto \
                     else (self.nucleo_x, self.nucleo_y)
+                herido = None; md = 360 * 360
+                for o in self.aliados:
+                    if o is u or o.clase != "ataque" or o.hp >= o.hpmax * 0.8: continue
+                    d2 = (o.x - u.x) ** 2 + (o.y - u.y) ** 2
+                    if d2 < md: md, herido = d2, o
+                if herido is not None: cx, cy = herido.x, herido.y
                 a = u.idx * 1.7 + self.tiempo * 0.4
                 tx, ty = cx + math.cos(a) * 46, cy + math.sin(a) * 46
                 if math.hypot(tx - u.x, ty - u.y) > 16:
@@ -2108,17 +3155,35 @@ class Juego:
                 objetivo = obj
             else:
                 u.orden = {"x": u.orden["x"], "y": u.orden["y"], "tipo": "mover", "obj": None}
+        ext = 130 if self.postura == 0 else 40
         if objetivo is None:
-            md = (u.rango + 130) ** 2
+            md = None
             for e in self.enemigos:
                 d2 = (e.x - u.x) ** 2 + (e.y - u.y) ** 2
-                if d2 < md: md, objetivo = d2, e
+                if d2 > (u.rango + ext) ** 2: continue
+                # prioriza sanadores y amenazas cercanas al núcleo
+                f = 0.5 if e.comp == "apoyo" else 1.0
+                p = d2 * f
+                if md is None or p < md: md, objetivo = p, e
+        if u.retira and not u.orden:
+            if objetivo is not None:
+                d = math.hypot(objetivo.x - u.x, objetivo.y - u.y)
+                u.ang = math.atan2(objetivo.y - u.y, objetivo.x - u.x)
+                if d <= u.rango and u.cd <= 0: self.disparar_aliado(u, objetivo)
+            if math.hypot(self.nucleo_x - u.x, self.nucleo_y - u.y) > 70:
+                self.ir_hacia(u, self.nucleo_x, self.nucleo_y, dt)
+            return
         if objetivo is not None:
             d = math.hypot(objetivo.x - u.x, objetivo.y - u.y)
             u.ang = math.atan2(objetivo.y - u.y, objetivo.x - u.x)
             persigue = u.orden is None or u.orden["tipo"] == "atacar"
-            if persigue and d > u.rango * 0.8:
-                self.ir_hacia(u, objetivo.x, objetivo.y, dt)
+            a_dist = u.rango >= 150 and not u.aire
+            if a_dist and d < u.rango * 0.4 and not ENEMIGO_TIPO[objetivo.tipo].get("boss") and persigue:
+                # a distancia: retrocede para seguir disparando (kiting)
+                self.mover(u, (u.x - objetivo.x) / (d or 1), (u.y - objetivo.y) / (d or 1), dt, u.vel * 0.8)
+            elif persigue and d > u.rango * 0.8:
+                if self.postura == 0 or u.orden is not None or d < u.rango + 60:
+                    self.ir_hacia(u, objetivo.x, objetivo.y, dt)
             if d <= u.rango and u.cd <= 0:
                 self.disparar_aliado(u, objetivo)
             if persigue: return
@@ -2126,7 +3191,11 @@ class Juego:
             if math.hypot(u.orden["x"] - u.x, u.orden["y"] - u.y) > 32:
                 self.ir_hacia(u, u.orden["x"], u.orden["y"], dt)
         else:
-            ax, ay = u.anchor
+            if self.postura == 2 and not self.unidad.muerto:
+                a = u.idx * 1.9
+                ax, ay = self.unidad.x + math.cos(a) * 70, self.unidad.y + math.sin(a) * 70
+            else:
+                ax, ay = u.anchor
             if math.hypot(ax - u.x, ay - u.y) > 30:
                 self.ir_hacia(u, ax, ay, dt)
 
@@ -2169,6 +3238,15 @@ class Juego:
         self.marcadores.append({"x": wx, "y": wy, "tipo": tipo, "t": 8.0})
         tocar("mando")
 
+    POSTURAS = [("AGRESIVA", "Persiguen a los enemigos lejos", (255, 130, 100)),
+                ("DEFENSIVA", "Sólo atacan lo que se acerca", (120, 200, 255)),
+                ("SÍGUEME", "Escoltan a tu unidad", (130, 230, 160))]
+
+    def ciclar_postura(self):
+        self.postura = (self.postura + 1) % 3
+        n, d, _c = self.POSTURAS[self.postura]
+        self.mensaje("Postura de tropas: %s · %s" % (n, d), (170, 205, 235)); tocar("click")
+
     def limpiar_ordenes(self):
         for u in self.aliados:
             u.orden = None; u.camino = None
@@ -2178,8 +3256,103 @@ class Juego:
     # ------------------------------------------------ enemigos
     def atacar_ed(self, e, ed):
         if e.cd <= 0:
-            e.cd = 0.9; ed.hp -= e.dano
+            e.cd = 0.9; ed.hp -= e.dano * e.asedio
             self.chispas(ed.x, ed.y, (255, 180, 110), 5)
+
+    def ia_sanador(self, e, dt):
+        e.heal_t -= dt
+        if e.heal_t > 0: return
+        e.heal_t = 0.25
+        r2 = 125 * 125
+        for o in self.enemigos:
+            if o is e or o.hp >= o.hpmax: continue
+            if (o.x - e.x) ** 2 + (o.y - e.y) ** 2 <= r2:
+                o.hp = min(o.hpmax, o.hp + e.cura * 0.25 * (1 + o.hpmax / 400.0))
+                self.chispas(o.x, o.y, (120, 232, 160), 1, 40)
+
+    def ia_onda(self, e, dt):
+        """Titán: onda de choque periódica que daña estructuras y tropas cercanas."""
+        e.t_onda -= dt
+        if e.t_onda > 0: return
+        R_ = e.onda; r2 = R_ * R_
+        golpeo = False
+        for ed in self.edificios.values():
+            if (ed.x - e.x) ** 2 + (ed.y - e.y) ** 2 <= r2: ed.hp -= e.dano * 1.2; golpeo = True
+        for a in self.aliados:
+            if (a.x - e.x) ** 2 + (a.y - e.y) ** 2 <= r2: a.hp -= e.dano * 0.7; golpeo = True
+        p = self.unidad
+        if not p.muerto and (p.x - e.x) ** 2 + (p.y - e.y) ** 2 <= r2: p.hp -= e.dano * 0.5; golpeo = True
+        if (self.nucleo_x - e.x) ** 2 + (self.nucleo_y - e.y) ** 2 <= (R_ + 30) ** 2:
+            self.dano_nucleo(e.dano * 0.8); golpeo = True
+        if golpeo:
+            e.t_onda = 5.0; self.shake = max(self.shake, 4.0)
+            for i in range(30):
+                a = i * math.tau / 30
+                self.particulas.append(Particula(e.x, e.y, math.cos(a) * R_ * 2.2, math.sin(a) * R_ * 2.2,
+                                                 0.5, (255, 140, 80), 4))
+        else:
+            e.t_onda = 0.5
+
+    def ia_bombardero(self, e, dt):
+        """Vuela hacia la estructura valiosa más cercana (torretas > producción > resto) y la bombardea."""
+        mejor, md = None, None
+        for ed in self.edificios.values():
+            cfg = EDIFICIOS[ed.tipo]
+            w = 0.5 if "municion" in cfg else 0.8 if cfg.get("cat") in ("rec", "ind") else 1.0
+            d2 = ((ed.x - e.x) ** 2 + (ed.y - e.y) ** 2) * w
+            if md is None or d2 < md: md, mejor = d2, ed
+        tx, ty = (mejor.x, mejor.y) if mejor else (self.nucleo_x, self.nucleo_y)
+        d = math.hypot(tx - e.x, ty - e.y) or 1.0
+        if d > 18:
+            self.mover(e, (tx - e.x) / d, (ty - e.y) / d, dt, e.vel)
+        elif e.cd <= 0:
+            e.cd = 1.5; R_ = 62
+            for ed in self.edificios.values():
+                if (ed.x - e.x) ** 2 + (ed.y - e.y) ** 2 <= R_ * R_: ed.hp -= e.dano
+            for a in self.aliados:
+                if (a.x - e.x) ** 2 + (a.y - e.y) ** 2 <= R_ * R_: a.hp -= e.dano * 0.6
+            if (self.nucleo_x - e.x) ** 2 + (self.nucleo_y - e.y) ** 2 <= (R_ + 28) ** 2: self.dano_nucleo(e.dano * 0.7)
+            self.explosion(e.x, e.y, 34)
+
+    def ia_ranged(self, e, dt, dn2):
+        """Artilleros/escupidores: eligen el mejor blanco (torretas > tropas > resto), predicen el movimiento
+        y retroceden si les molestan de cerca."""
+        r2 = e.rango * e.rango
+        mejor, md, kind = None, None, None
+        for ed in self.edificios.values():
+            d2 = (ed.x - e.x) ** 2 + (ed.y - e.y) ** 2
+            if d2 > r2: continue
+            w = 0.5 if "municion" in EDIFICIOS[ed.tipo] else 0.8 if "reparar" in EDIFICIOS[ed.tipo] else 1.0
+            if md is None or d2 * w < md: md, mejor, kind = d2 * w, ed, "ed"
+        for a in self.aliados:
+            d2 = (a.x - e.x) ** 2 + (a.y - e.y) ** 2
+            if d2 <= r2 and (md is None or d2 * 0.75 < md): md, mejor, kind = d2 * 0.75, a, "u"
+        p = self.unidad
+        if not p.muerto:
+            d2 = (p.x - e.x) ** 2 + (p.y - e.y) ** 2
+            if d2 <= r2 and (md is None or d2 * 0.9 < md): md, mejor, kind = d2 * 0.9, p, "u"
+        core = dn2 < r2
+        if mejor is None and not core:
+            self.paso_campo(e, dt); return
+        if e.cdd <= 0:
+            e.cdd = e.cad
+            if mejor is not None:
+                tx, ty = mejor.x, mejor.y
+                if kind == "u":
+                    t = math.hypot(tx - e.x, ty - e.y) / 240.0
+                    tx += (mejor.x - mejor.px) / max(dt, 1e-3) * t * 0.7
+                    ty += (mejor.y - mejor.py) / max(dt, 1e-3) * t * 0.7
+            else:
+                tx, ty = self.nucleo_x, self.nucleo_y
+            self.balas_e.append(BalaE(e.x, e.y, math.atan2(ty - e.y, tx - e.x), 240, e.dano))
+        # retrocede si una tropa/jugador se acerca demasiado
+        cerca = None; mc = (e.rango * 0.35) ** 2
+        for a in self.aliados:
+            d2 = (a.x - e.x) ** 2 + (a.y - e.y) ** 2
+            if d2 < mc: mc, cerca = d2, a
+        if cerca is not None:
+            d = math.hypot(e.x - cerca.x, e.y - cerca.y) or 1.0
+            self.mover(e, (e.x - cerca.x) / d, (e.y - cerca.y) / d, dt, e.vel * 0.7)
 
     def paso_campo(self, e, dt):
         tx, ty = int(e.x // TILE), int(e.y // TILE)
@@ -2200,7 +3373,11 @@ class Juego:
         u = self.unidad
         for e in self.enemigos[:]:
             e.cd -= dt; e.cdj -= dt; e.cdd -= dt; e.fase += dt * 3; e.flash = max(0.0, e.flash - dt)
+            e.lento = max(0.0, e.lento - dt)
+            e.vx = (e.x - e.px) / max(dt, 1e-3); e.vy = (e.y - e.py) / max(dt, 1e-3)
             e.px, e.py = e.x, e.y
+            if e.cura > 0: self.ia_sanador(e, dt)
+            if e.onda: self.ia_onda(e, dt)
             dn2 = (e.x - self.nucleo_x) ** 2 + (e.y - self.nucleo_y) ** 2
             atacando_nucleo = dn2 <= 40 * 40
             if not e.aire:
@@ -2229,7 +3406,9 @@ class Juego:
                             hit = True; break
                 if hit:
                     self.detonar(e); continue
-            if e.aire:
+            if e.comp == "bomber":
+                self.ia_bombardero(e, dt)
+            elif e.aire:
                 objetivo, md, kind = None, 700 * 700, None
                 for ed in self.edificios.values():
                     if "municion" not in EDIFICIOS[ed.tipo]: continue
@@ -2282,19 +3461,7 @@ class Juego:
                         else:
                             e.sin_ruta = 0
             elif e.comp == "ranged":
-                objetivo, md = None, e.rango * e.rango
-                for ed in self.edificios.values():
-                    d2 = (ed.x - e.x) ** 2 + (ed.y - e.y) ** 2
-                    if d2 < md: md, objetivo = d2, ed
-                objetivo_core = dn2 < e.rango * e.rango
-                if objetivo is not None or objetivo_core:
-                    if e.cdd <= 0:
-                        e.cdd = e.cad
-                        tx, ty = (objetivo.x, objetivo.y) if objetivo else (self.nucleo_x, self.nucleo_y)
-                        ang = math.atan2(ty - e.y, tx - e.x)
-                        self.balas_e.append(BalaE(e.x, e.y, ang, 240, e.dano))
-                else:
-                    self.paso_campo(e, dt)
+                self.ia_ranged(e, dt, dn2)
             else:
                 self.paso_campo(e, dt)
             if not u.muerto:
@@ -2323,6 +3490,7 @@ class Juego:
                 self.enemigos.remove(e); continue
             if e.hp <= 0:
                 self.enemigos.remove(e); self.muertes += 1
+                if not MODO_DEMO[0]: STATS["muertes_total"] = STATS.get("muertes_total", 0) + 1
                 self.explosion(e.x, e.y, e.radio + 14)
                 botin = ENEMIGO_TIPO[e.tipo]["botin"]
                 for r, c in botin.items():
@@ -2359,9 +3527,17 @@ class Juego:
 
     def act_balas_e(self, dt):
         u = self.unidad
+        domos = [ed for ed in self.edificios.values() if "domo" in EDIFICIOS[ed.tipo] and ed.escudo > 0] \
+            if self.balas_e else []
         for b in self.balas_e[:]:
             b.x += b.vx * dt; b.y += b.vy * dt; b.vida -= dt
             muerta = b.vida <= 0 or not (0 <= b.x < MUNDO_W and 0 <= b.y < MUNDO_H)
+            if not muerta and domos:
+                for dm in domos:
+                    rd = EDIFICIOS[dm.tipo]["domo"]["radio"]
+                    if dm.escudo > 0 and (b.x - dm.x) ** 2 + (b.y - dm.y) ** 2 <= rd * rd:
+                        dm.escudo -= b.dano; dm.flash_esc = 1.0
+                        self.chispas(b.x, b.y, (130, 200, 255), 3, 70); muerta = True; break
             if not muerta:
                 tx, ty = int(b.x // TILE), int(b.y // TILE)
                 if self.mapa[ty][tx] == PARED:
@@ -2374,6 +3550,11 @@ class Juego:
                         self.dano_nucleo(b.dano); self.chispas(b.x, b.y, (255, 120, 90), 4); muerta = True
                     elif not u.muerto and (b.x - u.x) ** 2 + (b.y - u.y) ** 2 < 14 * 14:
                         u.hp -= b.dano; self.chispas(u.x, u.y, (255, 150, 120), 4); muerta = True
+                    else:
+                        for a in self.aliados:
+                            if (b.x - a.x) ** 2 + (b.y - a.y) ** 2 < (a.radio + 3) ** 2:
+                                a.hp -= b.dano; self.chispas(a.x, a.y, (255, 150, 120), 4)
+                                muerta = True; break
             if muerta: self.balas_e.remove(b)
 
     # ------------------------------------------------ actualización
@@ -2382,13 +3563,17 @@ class Juego:
         self.zoom += (self.zoom_obj - self.zoom) * min(1.0, 12 * dt)
         self.vw, self.vh = int(ANCHO / self.zoom), int(ALTO / self.zoom)
         u = self.unidad
-        mx, my = pygame.mouse.get_pos()
+        mx, my = raton()
         if self.cam_fx is None: self.cam_fx, self.cam_fy = u.x, u.y
-        ax = u.x + (mx - ANCHO / 2) / self.zoom * 0.22
-        ay = u.y + (my - ALTO / 2) / self.zoom * 0.22
+        if self.estado == "menu":
+            ax, ay = self.cam_demo
+        else:
+            ax = u.x + (mx - ANCHO / 2) / self.zoom * 0.22
+            ay = u.y + (my - ALTO / 2) / self.zoom * 0.22
         kc = min(1.0, 7 * dt)
         self.cam_fx += (ax - self.cam_fx) * kc; self.cam_fy += (ay - self.cam_fy) * kc
-        shx = random.uniform(-1, 1) * self.shake; shy = random.uniform(-1, 1) * self.shake
+        sh = self.shake if (STATS.get("sacudida", True) and self.estado != "menu") else 0.0
+        shx = random.uniform(-1, 1) * sh; shy = random.uniform(-1, 1) * sh
         self.camx = int(clamp(self.cam_fx - self.vw / 2 + shx, 0, MUNDO_W - self.vw))
         self.camy = int(clamp(self.cam_fy - self.vh / 2 + shy, 0, MUNDO_H - self.vh))
         self.mouse_mundo = (self.camx + mx / self.zoom, self.camy + my / self.zoom)
@@ -2404,6 +3589,8 @@ class Juego:
             if self.banner["t"] <= 0: self.banner = None
         self.act_particulas(dt)
         self.act_meta(dt)
+        if self.estado == "menu":
+            self.act_demo(dt); self.act_menu(dt); return
         if self.estado == "intro":
             self.intro_t = min(self.intro_t + dt, 3.0) if not self.listo else self.intro_t + dt
             if 2.1 < self.intro_t < 3.0 and random.random() < 0.5:
@@ -2416,15 +3603,11 @@ class Juego:
             return
         if self.estado != "jugando": return
         self.astar_budget = 8
-        mpos = pygame.mouse.get_pos()
+        mpos = raton()
         bloqueado = (self.build_mode or self.modo_mando() or self.inv_abierta
                      or self.menu_ed is not None or self.en_ui(mpos) or u.muerto)
         self.disparando = pygame.mouse.get_pressed()[0] and not bloqueado
-        self.campo_cd -= dt
-        if self.campo_sucio and self.campo_cd <= 0:
-            self.campo = calcular_campo(self.mapa, self.edificios, self.txc, self.tyc,
-                                        lambda ed: 10 + ed.hpmax // 8)
-            self.campo_sucio = False; self.campo_cd = 0.3
+        self.act_campo(dt)
         self.act_unidad(dt)
         self.minar_manual(dt)
         self.act_edificios(dt)
@@ -2448,7 +3631,7 @@ class Juego:
     def eventos(self):
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
-                pygame.quit(); sys.exit()
+                guardar_stats(); pygame.quit(); sys.exit()
             elif ev.type == pygame.KEYDOWN:
                 self.tecla(ev.key, getattr(ev, "unicode", ""))
             elif ev.type == getattr(pygame, "WINDOWFOCUSLOST", -1) and self.estado == "jugando":
@@ -2459,26 +3642,26 @@ class Juego:
                     if tab == 0: self.dev["scroll"] = max(0, self.dev["scroll"] - ev.y * 40)
                     elif tab == 1: self.dev["scroll_api"] = max(0, self.dev["scroll_api"] - ev.y * 3)
                     else: self.dev["scroll_log"] = max(0, self.dev["scroll_log"] - ev.y * 3)
-                elif not self.inv_abierta:
-                    self.zoom_obj = clamp(self.zoom_obj * (1.12 ** ev.y), ZOOM_MIN, ZOOM_MAX)
+                elif not self.inv_abierta and self.estado != "menu":
+                    self.zoom_obj = clamp(self.zoom_obj * (1.12 ** ev.y), self.zmin, ZOOM_MAX)
             elif ev.type == pygame.MOUSEBUTTONDOWN:
-                if ev.button == 4: self.zoom_obj = clamp(self.zoom_obj * 1.12, ZOOM_MIN, ZOOM_MAX)
-                elif ev.button == 5: self.zoom_obj = clamp(self.zoom_obj / 1.12, ZOOM_MIN, ZOOM_MAX)
-                elif ev.button == 1: self.click_izq(ev.pos)
-                elif ev.button == 3: self.click_der(ev.pos)
+                if ev.button == 4: self.zoom_obj = clamp(self.zoom_obj * 1.12, self.zmin, ZOOM_MAX)
+                elif ev.button == 5: self.zoom_obj = clamp(self.zoom_obj / 1.12, self.zmin, ZOOM_MAX)
+                elif ev.button == 1: self.click_izq(a_logico(ev.pos))
+                elif ev.button == 3: self.click_der(a_logico(ev.pos))
             elif ev.type == pygame.MOUSEBUTTONUP:
-                if ev.button == 1: self.soltar_izq(ev.pos)
+                if ev.button == 1: self.soltar_izq(a_logico(ev.pos))
             elif ev.type == pygame.MOUSEMOTION:
                 if self.arrastre:
-                    self.arrastre["ex"], self.arrastre["ey"] = ev.pos
+                    self.arrastre["ex"], self.arrastre["ey"] = a_logico(ev.pos)
 
     def tecla(self, k, uni=""):
         if k == pygame.K_F11:
-            try: pygame.display.toggle_fullscreen()
-            except Exception: pass
-            return
+            self.alternar_pantalla_completa(); return
         if self.dev["abierta"]:
             self.dev_tecla(k, uni); return
+        if self.estado == "menu":
+            self.tecla_menu(k, uni); return
         if k == pygame.K_ESCAPE:
             if self.menu_ed is not None: self.menu_ed = None
             elif self.inv_abierta: self.inv_abierta = False
@@ -2486,7 +3669,7 @@ class Juego:
             elif self.build_mode: self.build_mode = False; self.seleccion = None
             elif self.sel_unidades: self.sel_unidades.clear()
             elif self.estado == "jugando": self.pausa = not self.pausa
-            elif self.estado in ("gameover", "victoria"): pygame.quit(); sys.exit()
+            elif self.estado in ("gameover", "victoria"): self.ir_al_menu()
             return
         if k == pygame.K_TAB and self.estado != "intro":
             self.dev["abierta"] = True; return
@@ -2495,12 +3678,13 @@ class Juego:
         if self.estado == "intro":
             if k in (pygame.K_SPACE, pygame.K_RETURN):
                 self.listo = True; self.intro_t = max(self.intro_t, 3.0)
-            elif k in (pygame.K_1, pygame.K_2, pygame.K_3):
-                self.set_dificultad(k - pygame.K_1)
             return
         if self.estado in ("gameover", "victoria"):
-            if k == pygame.K_r: self.reiniciar()
+            if k == pygame.K_r: self.pantalla_carga("Reintentando..."); self.reiniciar(self.semilla)
+            elif k == pygame.K_n: self.pantalla_carga("Generando mundo..."); self.reiniciar()
+            elif k == pygame.K_m: self.ir_al_menu()
             return
+        if k == pygame.K_F5 and self.estado == "jugando": self.guardar_partida(); return
         if k == pygame.K_p: self.pausa = not self.pausa; return
         if self.pausa: return
         if k == pygame.K_i:
@@ -2515,6 +3699,7 @@ class Juego:
             if not self.build_mode: self.seleccion = None
             return
         if k == pygame.K_c: self.limpiar_ordenes(); return
+        if k == pygame.K_v: self.ciclar_postura(); return
         if k == pygame.K_t: self.ciclar_vel(); return
         if k == pygame.K_n: self.llamar_oleada(); return
         if k == pygame.K_g: self.show_grid = not self.show_grid; return
@@ -2537,7 +3722,9 @@ class Juego:
 
     def click_izq(self, pos):
         if self.dev["abierta"]: self.dev_click(pos); return
-        if self.estado == "intro": self.click_intro(pos); return
+        if self.estado == "menu": self.click_menu(pos); return
+        if self.estado == "intro": self.listo = True; self.intro_t = max(self.intro_t, 3.0); return
+        if self.estado in ("gameover", "victoria"): self.click_fin(pos); return
         if self.estado == "jugando" and self.pausa: self.click_pausa(pos); return
         if self.estado != "jugando": return
         if self.inv_abierta:
@@ -2551,6 +3738,7 @@ class Juego:
             if not self.rect_menu.collidepoint(pos): self.menu_ed = None
             return
         if self.rect_vel.collidepoint(pos): self.ciclar_vel(); return
+        if self.aliados and self.rect_tropas.collidepoint(pos): self.ciclar_postura(); return
         if not self.oleada_activa and self.rect_ya.collidepoint(pos): self.llamar_oleada(); return
         if self.en_ui(pos):
             if self.build_mode:
@@ -2592,6 +3780,7 @@ class Juego:
 
     def click_der(self, pos):
         if self.dev["abierta"]: self.dev["abierta"] = False; return
+        if self.estado == "menu": self.mm_activar("volver"); return
         if self.estado != "jugando" or self.pausa: return
         if self.inv_abierta: self.inv_abierta = False; return
         if self.menu_ed is not None: self.menu_ed = None; return
@@ -2735,6 +3924,20 @@ class Juego:
             pygame.draw.circle(vista, col, (int(mk["x"] - cx), int(mk["y"] - cy)), int(10 + pul), 2)
             pygame.draw.line(vista, col, (mk["x"] - cx, mk["y"] - cy - 14),
                              (mk["x"] - cx, mk["y"] - cy), 2)
+        for ed in self.edificios.values():
+            cd_ = EDIFICIOS[ed.tipo].get("domo")
+            if not cd_ or ed.escudo <= 0: continue
+            px_, py_ = int(ed.x - cx), int(ed.y - cy)
+            rr = cd_["radio"]
+            if px_ < -rr or px_ > self.vw + rr or py_ < -rr or py_ > self.vh + rr: continue
+            f = ed.escudo / cd_["escudo"]
+            s_ = pygame.Surface((rr * 2 + 4, rr * 2 + 4), pygame.SRCALPHA)
+            pygame.draw.circle(s_, (90, 170, 255, int(16 + 26 * ed.flash_esc)), (rr + 2, rr + 2), rr)
+            pygame.draw.circle(s_, (150, 215, 255, int(90 + 120 * ed.flash_esc)), (rr + 2, rr + 2), rr, 2)
+            if f < 1:
+                pygame.draw.arc(s_, (200, 235, 255, 200), (2, 2, rr * 2, rr * 2),
+                                self.tiempo, self.tiempo + math.tau * f, 3)
+            vista.blit(s_, (px_ - rr - 2, py_ - rr - 2))
         if not self.unidad.muerto: self.dib_unidad(vista)
         for u in self.aliados: self.dib_aliado(vista, u)
         for e in self.enemigos: self.dib_enemigo(vista, e)
@@ -2742,9 +3945,12 @@ class Juego:
             bx, by = b.x - cx, b.y - cy
             pygame.draw.line(vista, b.color, (bx - b.vx * 0.02, by - b.vy * 0.02), (bx, by), 3)
             pygame.draw.circle(vista, b.color, (int(bx), int(by)), b.r)
+            if -20 < bx < self.vw + 20 and -20 < by < self.vh + 20:
+                dib_brillo(vista, bx, by, b.color, 11 + b.r * 2)
         for b in self.balas_e:
             pygame.draw.circle(vista, (255, 140, 90), (int(b.x - cx), int(b.y - cy)), 4)
             pygame.draw.circle(vista, (120, 40, 20), (int(b.x - cx), int(b.y - cy)), 4, 1)
+            dib_brillo(vista, b.x - cx, b.y - cy, (255, 110, 60), 13)
         for (x0, y0, x1, y1), _t in self.rayos:
             pts = [(x0 - cx, y0 - cy)]
             for i in range(1, 5):
@@ -2894,6 +4100,12 @@ class Juego:
                 pygame.draw.rect(surf, col, (int(x - 11), int(y + 17), int(22 * frac), 2))
                 pygame.draw.circle(surf, col, (int(x), int(y)),
                                    int(17 + math.sin(self.tiempo * 5) * 2), 1)
+        elif "domo" in cfg:
+            c = (130, 200, 255)
+            self._chasis(surf, x, y, 26, 26, (46, 56, 74))
+            pygame.draw.circle(surf, (24, 30, 42), (int(x), int(y)), 9)
+            pygame.draw.circle(surf, c, (int(x), int(y)), int(6 + math.sin(self.tiempo * 3) * 1.5))
+            pygame.draw.circle(surf, (230, 245, 255), (int(x), int(y)), 3)
         elif "reparar" in cfg:
             g = (110, 230, 140)
             self._chasis(surf, x, y, 26, 26, (50, 66, 58))
@@ -3121,6 +4333,20 @@ class Juego:
                                          (bx + math.cos(a - 1.9) * 4, by + math.sin(a - 1.9) * 4)])
                 pygame.draw.circle(surf, (255, 120, 150), (int(x), int(y)),
                                    int(r + 4 + math.sin(e.fase) * 3), 2)
+        if e.comp == "apoyo":
+            g = (140, 255, 180)
+            pygame.draw.rect(surf, g, (int(x - 2), int(y - r * 0.6), 4, int(r * 1.2)))
+            pygame.draw.rect(surf, g, (int(x - r * 0.6), int(y - 2), int(r * 1.2), 4))
+            pygame.draw.circle(surf, (120, 232, 160), (int(x), int(y)), int(r + 5 + math.sin(e.fase) * 2), 1)
+        elif e.comp == "bomber":
+            for sg in (-1, 1):
+                pygame.draw.line(surf, (70, 40, 100), (x, y), (x - math.cos(ang) * 4 + sg * math.sin(ang) * r * 1.7,
+                                                              y - math.sin(ang) * 4 - sg * math.cos(ang) * r * 1.7), 4)
+            pygame.draw.circle(surf, (60, 30, 90), (int(x), int(y)), 4)
+        elif e.tipo == "ariete":
+            pygame.draw.circle(surf, (110, 70, 40), (int(x + math.cos(ang) * r * 0.7), int(y + math.sin(ang) * r * 0.7)), 5)
+        if e.lento > 0:
+            pygame.draw.circle(surf, (150, 215, 255), (int(x), int(y)), int(r + 5), 1)
         if e.flash > 0:
             pygame.draw.circle(surf, (255, 255, 255), (int(x), int(y)), int(r + 3), 2)
         frac = e.hp / e.hpmax
@@ -3147,7 +4373,7 @@ class Juego:
                     pygame.draw.circle(surf, (90, 120, 170),
                                        (int(ed0.x - self.camx), int(ed0.y - self.camy)),
                                        EDIFICIOS[ed0.tipo]["rango"], 1)
-        if self.en_ui(pygame.mouse.get_pos()): return
+        if self.en_ui(raton()): return
         tx = int(self.mouse_mundo[0] // TILE); ty = int(self.mouse_mundo[1] // TILE)
         if not (0 <= tx < MAP_W and 0 <= ty < MAP_H): return
         cx, cy = self.camx, self.camy
@@ -3164,10 +4390,13 @@ class Juego:
             pygame.draw.circle(surf, col, r.center, cfg["rango"], 1)
         elif "reparar" in cfg:
             pygame.draw.circle(surf, col, r.center, cfg["reparar"]["radio"], 1)
+        elif "domo" in cfg:
+            pygame.draw.circle(surf, col, r.center, cfg["domo"]["radio"], 1)
 
     # ------------------------------------------------ HUD
     def dibujar_hud(self, surf):
         self.dib_oleada(surf)
+        if self.aliados: self.dib_postura(surf)
         self.dib_recursos(surf)
         self.dib_objetivo(surf)
         if self.mini_visible: self.dib_minimapa(surf)
@@ -3194,11 +4423,20 @@ class Juego:
             txt(surf, "MODO MANDO — arrastra: seleccionar · clic: marcador · C: liberar",
                 ANCHO / 2, ALTO - 24, 17, (90, 220, 255), "center", bold=True)
 
+    def dib_postura(self, surf):
+        r = self.rect_tropas
+        n, d, c = self.POSTURAS[self.postura]
+        caja(surf, r.x, r.y, r.w, r.h, alfa=185)
+        hov = r.collidepoint(raton())
+        pygame.draw.circle(surf, c, (r.x + 13, r.centery), 4)
+        txt(surf, "TROPAS: %s" % n, r.x + 24, r.y + 4, 15, (235, 240, 250) if hov else (205, 212, 225), bold=True)
+        txt(surf, "[V]", r.right - 8, r.y + 5, 14, (255, 225, 130) if hov else (150, 158, 172), "topright")
+
     def dib_oleada(self, surf):
         r = self.rect_oleada
         caja(surf, r.x, r.y, r.w, r.h)
-        txt(surf, "OLEADA %d/%d" % (self.oleada, MAX_OLEADAS), r.x + 10, r.y + 7, 21,
-            (235, 240, 250), bold=True)
+        etq = "OLEADA %d/%d" % (self.oleada, self.max_ol) if self.max_ol else "OLEADA %d" % self.oleada
+        txt(surf, etq, r.x + 10, r.y + 7, 21, (235, 240, 250), bold=True)
         vr = self.rect_vel
         fast = self.vel_juego > 1
         pygame.draw.rect(surf, (62, 54, 36) if fast else (28, 31, 38), vr, border_radius=3)
@@ -3211,9 +4449,11 @@ class Juego:
             frac = 1.0
         else:
             t = max(0.0, self.timer_oleada)
-            txt(surf, "Próxima: %02d:%02d" % (int(t // 60), int(t % 60)),
-                r.x + 10, r.y + 32, 16, (210, 215, 225))
-            hov = self.rect_ya.collidepoint(pygame.mouse.get_pos())
+            if self.sandbox: txt(surf, "SANDBOX · tú decides", r.x + 10, r.y + 32, 16, (210, 215, 225))
+            else:
+                txt(surf, "Próxima: %02d:%02d" % (int(t // 60), int(t % 60)),
+                    r.x + 10, r.y + 32, 16, (210, 215, 225))
+            hov = self.rect_ya.collidepoint(raton())
             txt(surf, "[N] llamar ya", r.right - 10, r.y + 34, 14,
                 (255, 225, 130) if hov else (150, 158, 172), "topright")
             frac = clamp(1 - self.timer_oleada / self.t_oleada_base, 0, 1)
@@ -3225,11 +4465,14 @@ class Juego:
         pygame.draw.rect(surf, (30, 34, 42), (r.x + 92, r.y + 71, r.w - 104, 6), border_radius=2)
         pygame.draw.rect(surf, (90, 220, 140) if frac2 > 0.35 else (255, 100, 80),
                          (r.x + 92, r.y + 71, int((r.w - 104) * frac2), 6), border_radius=2)
+        if self.oleada_activa and self.evento:
+            nom = {"meteoros": "Lluvia de meteoros", "enjambre": "Enjambre", "asedio": "Fuerzas de asedio"}[self.evento]
+            txt(surf, "! " + nom, r.x + 10, r.y + 79, 13, (255, 200, 110))
 
     def dib_recursos(self, surf):
         r = self.rect_res
         caja(surf, r.x, r.y, r.w, r.h, alfa=185)
-        mpos = pygame.mouse.get_pos(); hover = None
+        mpos = raton(); hover = None
         for i, res in enumerate(RECURSOS):
             cx = r.x + 18 + i * 63
             icono_res(surf, res, cx, r.y + 17, 6)
@@ -3290,7 +4533,7 @@ class Juego:
                 (245, 240, 230) if act else (150, 158, 172), "center", bold=act)
             self.hit_tabs.append((i, tr))
         items = items_por_cat[CATEGORIAS[self.cat][0]]
-        mpos = pygame.mouse.get_pos(); hover = None
+        mpos = raton(); hover = None
         paso = 50 if len(items) <= 13 else (r.w - 20) // max(1, len(items))
         total = len(items) * paso
         x0 = r.x + (r.w - total) // 2
@@ -3346,7 +4589,7 @@ class Juego:
                 or self.inv_abierta or self.ayuda or self.menu_ed is not None
                 or self.arrastre or self.seleccion):
             self.tip_listo = False; return
-        mpos = pygame.mouse.get_pos()
+        mpos = raton()
         if self.en_ui(mpos):
             self.tip_listo = False; return
         wx, wy = self.mouse_mundo
@@ -3437,6 +4680,9 @@ class Juego:
                 lineas.append(("Repara %.0f HP/s en %d px" %
                                (cfg["reparar"]["hps"], cfg["reparar"]["radio"]), (110, 230, 140)))
                 lineas.append(("También cura el núcleo cercano", (150, 158, 172)))
+            elif "domo" in cfg:
+                lineas.append(("Escudo: %d / %d" % (ed.escudo, cfg["domo"]["escudo"]), (130, 200, 255)))
+                barra = (clamp(ed.escudo / cfg["domo"]["escudo"], 0, 1), (130, 200, 255))
             else:
                 lineas.append(("Barrera defensiva", (170, 178, 192)))
             lineas.append(("Integridad: %d/%d" % (max(0, ed.hp), ed.hpmax), (170, 178, 192)))
@@ -3689,7 +4935,7 @@ class Juego:
                 pygame.draw.lines(surf, col, False, pts, 2)
         # nodos
         self.inv_hits = []
-        mpos = pygame.mouse.get_pos()
+        mpos = raton()
         hover_tec = None
         for t in TECNOLOGIAS:
             nr = rects.get(t["id"])
@@ -3924,59 +5170,43 @@ class Juego:
 
     def dibujar_intro(self, surf):
         k = clamp(self.intro_t / 2.1, 0, 1)
-        for y0, h0 in ((88, 160), (428, 190)):
+        y1 = int(ALTO * 0.10)
+        for y0, h0 in ((y1, 170), (int(ALTO * 0.66), 150)):
             band = pygame.Surface((ANCHO, h0), pygame.SRCALPHA)
             band.fill((10, 11, 15, 170)); surf.blit(band, (0, y0))
-        txt(surf, "NOVA CORE", ANCHO / 2, 120, 64, AMBAR, "center", bold=True)
-        txt(surf, "EXPANSIÓN .IO · v2.3 · ÁRBOL TECNOLÓGICO", ANCHO / 2, 168, 22,
-            (150, 140, 120), "center")
+        txt(surf, "NOVA CORE", ANCHO / 2, y1 + 44, 64, AMBAR, "center", bold=True)
+        txt(surf, "%s · %s · semilla %d" % (MODOS[self.modo][0], DIFICULTADES[self.dificultad][0], self.semilla),
+            ANCHO / 2, y1 + 94, 20, (170, 160, 140), "center")
         if k < 1:
             txt(surf, "NÚCLEO ATERRIZANDO" + "." * int(self.tiempo * 3 % 4),
-                ANCHO / 2, 220, 26, (200, 210, 225), "center")
+                ANCHO / 2, y1 + 136, 24, (200, 210, 225), "center")
         else:
-            txt(surf, "NÚCLEO DESPLEGADO", ANCHO / 2, 220, 26, (130, 255, 170), "center")
-        nmods = sum(1 for m in (GESTOR.mods if GESTOR else []) if m.habilitado)
-        mp = pygame.mouse.get_pos()
-        self.intro_hits = []
-        txt(surf, "DIFICULTAD  (teclas 1 · 2 · 3)", ANCHO / 2, 440, 15, (150, 158, 172), "center")
-        bx0 = (ANCHO - (3 * 150 + 2 * 14)) // 2
-        for i, (nom, _a, _b) in enumerate(DIFICULTADES):
-            br = pygame.Rect(bx0 + i * 164, 460, 150, 40)
-            sel = i == self.dificultad
-            pygame.draw.rect(surf, (70, 62, 38) if sel else (36, 40, 50), br, border_radius=4)
-            pygame.draw.rect(surf, AMBAR if sel else (110, 118, 136) if br.collidepoint(mp)
-                             else (70, 76, 90), br, 2 if sel else 1, border_radius=4)
-            txt(surf, "%d · %s" % (i + 1, nom), br.centerx, br.centery, 18,
-                (250, 240, 220) if sel else (160, 168, 182), "center", bold=sel)
-            self.intro_hits.append((br, i))
-        txt(surf, DIF_DESC[self.dificultad], ANCHO / 2, 514, 15, (170, 178, 192), "center")
-        sr = pygame.Rect(ANCHO // 2 - 140, 550, 280, 48)
-        hv = sr.collidepoint(mp)
-        pygame.draw.rect(surf, (96, 80, 44) if hv else (70, 62, 38), sr, border_radius=4)
-        pygame.draw.rect(surf, AMBAR, sr, 2, border_radius=4)
-        txt(surf, "COMENZAR  [ESPACIO]", sr.centerx, sr.centery, 20, (255, 240, 215), "center", bold=True)
-        self.intro_hits.append((sr, "start"))
-        if STATS["partidas"]:
-            txt(surf, "Partidas: %d · Victorias: %d · Mejor oleada: %d" %
-                (STATS["partidas"], STATS["victorias"], STATS["mejor_oleada"]),
-                ANCHO / 2, ALTO - 58, 15, (130, 140, 158), "center")
-        txt(surf, "Mods activos: %d · TAB gestionar · F11 pantalla completa" % nmods,
-            ANCHO / 2, ALTO - 34, 16, (140, 150, 168), "center")
+            txt(surf, "NÚCLEO DESPLEGADO", ANCHO / 2, y1 + 136, 24, (130, 255, 170), "center")
+        txt(surf, "[Espacio] omitir", ANCHO / 2, int(ALTO * 0.66) + 70, 18, (150, 158, 172), "center")
 
     def dibujar_overlay(self, surf, titulo, sub, color):
         s = pygame.Surface((ANCHO, ALTO), pygame.SRCALPHA)
-        s.fill((8, 10, 14, 170))
+        s.fill((8, 10, 14, 175))
         surf.blit(s, (0, 0))
-        txt(surf, titulo, ANCHO / 2, ALTO / 2 - 70, 56, color, "center", bold=True)
-        txt(surf, sub, ANCHO / 2, ALTO / 2 - 10, 22, (210, 215, 225), "center")
+        cy = ALTO // 2
+        txt(surf, titulo, ANCHO / 2, cy - 110, 56, color, "center", bold=True)
+        txt(surf, sub, ANCHO / 2, cy - 50, 22, (210, 215, 225), "center")
         txt(surf, "Tiempo: %02d:%02d · Estructuras: %d · Bajas: %d · Unidades: %d · Techs: %d" %
             (int(self.tiempo // 60), int(self.tiempo % 60), self.construidos,
              self.muertes, self.unidades_creadas, len(self.tecnologias)),
-            ANCHO / 2, ALTO / 2 + 24, 18, (170, 178, 192), "center")
-        txt(surf, "Partidas: %d · Victorias: %d · Mejor oleada: %d" %
-            (STATS["partidas"], STATS["victorias"], STATS["mejor_oleada"]),
-            ANCHO / 2, ALTO / 2 + 46, 16, (130, 140, 158), "center")
-        txt(surf, "R: reiniciar · ESC: salir", ANCHO / 2, ALTO / 2 + 84, 22, (255, 225, 130), "center")
+            ANCHO / 2, cy - 16, 18, (170, 178, 192), "center")
+        txt(surf, "Partidas: %d · Victorias: %d · Mejor oleada: %d · Semilla: %d" %
+            (STATS["partidas"], STATS["victorias"], STATS["mejor_oleada"], self.semilla),
+            ANCHO / 2, cy + 10, 16, (130, 140, 158), "center")
+        self.fin_hits = []; mp = raton()
+        for i, (lab, acc) in enumerate((("Reintentar  [R]", "reintentar"), ("Nuevo mundo  [N]", "nueva"),
+                                        ("Menú principal  [M]", "menu"))):
+            r = pygame.Rect(ANCHO // 2 - 345 + i * 235, cy + 56, 220, 46)
+            hov = r.collidepoint(mp)
+            pygame.draw.rect(surf, (66, 58, 36) if hov else (32, 36, 48), r, border_radius=5)
+            pygame.draw.rect(surf, AMBAR if hov else (90, 98, 118), r, 1, border_radius=5)
+            txt(surf, lab, r.centerx, r.centery, 18, (255, 240, 215) if hov else (214, 220, 232), "center", bold=hov)
+            self.fin_hits.append((r, acc))
 
     def dib_atajos(self, surf):
         if self.estado != "jugando": return
@@ -4016,19 +5246,33 @@ class Juego:
     def dibujar_pausa(self, surf):
         s = pygame.Surface((ANCHO, ALTO), pygame.SRCALPHA)
         s.fill((8, 10, 14, 190)); surf.blit(s, (0, 0))
-        w, h = 360, 400
+        filas = ["continuar", "ayuda", "sonido", "volumen", "guardar", "menu", "salir"]
+        w = 380; paso = 48; h = 84 + len(filas) * paso + 34
         x, y = (ANCHO - w) // 2, (ALTO - h) // 2
         caja(surf, x, y, w, h, alfa=242)
         txt(surf, "PAUSA", ANCHO / 2, y + 16, 36, AMBAR, "midtop", bold=True)
-        mpos = pygame.mouse.get_pos()
-        botones = [("Continuar  [P]", "continuar"), ("Controles  [H]", "ayuda"),
-                   ("Sonido: " + ("ACTIVADO" if STATS["sonido"] else "SILENCIADO"), "sonido"),
-                   ("Reiniciar partida", "reiniciar"), ("Salir del juego", "salir")]
+        mpos = raton()
         self.pausa_hits = []
-        for i, (lab, acc) in enumerate(botones):
-            br = pygame.Rect(x + 30, y + 78 + i * 54, w - 60, 42)
-            peligro = acc in ("reiniciar", "salir")
-            conf = self.conf == acc
+        for i, acc in enumerate(filas):
+            br = pygame.Rect(x + 30, y + 74 + i * paso, w - 60, 40)
+            if acc == "volumen":
+                vol = STATS.get("volumen", 0.8)
+                for rr, lab, a2 in ((pygame.Rect(br.x, br.y, 44, 40), "-", "vol-"),
+                                    (pygame.Rect(br.right - 44, br.y, 44, 40), "+", "vol+")):
+                    hv = rr.collidepoint(mpos)
+                    pygame.draw.rect(surf, (50, 56, 72) if hv else (30, 34, 44), rr, border_radius=4)
+                    pygame.draw.rect(surf, AMBAR if hv else (80, 88, 104), rr, 1, border_radius=4)
+                    txt(surf, lab, rr.centerx, rr.centery, 22, (240, 244, 252), "center", bold=True)
+                    self.pausa_hits.append((rr, a2))
+                barra = pygame.Rect(br.x + 56, br.y + 16, br.w - 112, 8)
+                pygame.draw.rect(surf, (30, 34, 44), barra, border_radius=3)
+                pygame.draw.rect(surf, AMBAR, (barra.x, barra.y, int(barra.w * vol), barra.h), border_radius=3)
+                txt(surf, "Volumen %d%%" % round(vol * 100), br.centerx, br.y + 6, 12, (170, 178, 192), "center")
+                continue
+            lab = {"continuar": "Continuar  [P]", "ayuda": "Controles  [H]",
+                   "sonido": "Sonido: " + ("ACTIVADO" if STATS["sonido"] else "SILENCIADO"),
+                   "guardar": "Guardar partida  [F5]", "menu": "Menú principal", "salir": "Salir del juego"}[acc]
+            peligro = acc in ("menu", "salir"); conf = self.conf == acc
             if conf: lab = "¿Seguro? Pulsa de nuevo"
             hover = br.collidepoint(mpos)
             fondo = (88, 40, 40) if conf else (50, 56, 72) if hover else (30, 34, 44)
@@ -4037,9 +5281,8 @@ class Juego:
             pygame.draw.rect(surf, borde, br, 1, border_radius=4)
             txt(surf, lab, br.centerx, br.centery, 18, (240, 244, 252), "center", bold=hover)
             self.pausa_hits.append((br, acc))
-        txt(surf, "Partidas %d · Victorias %d · Mejor oleada %d" %
-            (STATS["partidas"], STATS["victorias"], STATS["mejor_oleada"]),
-            ANCHO / 2, y + h - 30, 14, (130, 140, 158), "center")
+        txt(surf, "%s · semilla %d" % (MODOS[self.modo][0], self.semilla),
+            ANCHO / 2, y + h - 26, 14, (130, 140, 158), "center")
 
     def flechas_borde(self, surf):
         if not self.oleada_activa: return
@@ -4062,7 +5305,11 @@ class Juego:
         vista, _ = self.get_vista(self.vw, self.vh)
         self.dibujar_mundo(vista)
         pygame.transform.scale(vista, (ANCHO, ALTO), pant)
-        pant.blit(self.vineta, (0, 0))
+        if STATS.get("vineta", True): pant.blit(self.vineta, (0, 0))
+        if self.estado == "menu":
+            self.dibujar_menu_principal(pant)
+            if self.dev["abierta"]: self.dibujar_dev(pant)
+            return
         if self.flash_nucleo > 0:
             self.vineta_roja.set_alpha(int(120 * clamp(self.flash_nucleo / 0.35, 0, 1)))
             pant.blit(self.vineta_roja, (0, 0))
@@ -4084,15 +5331,19 @@ class Juego:
         if self.dev["abierta"]: self.dibujar_dev(pant)
 
     # ------------------------------------------------ bucle principal
-    def ejecutar(self, pant):
-        self.pant = pant
+    def ejecutar(self, pant=None):
         reloj = pygame.time.Clock()
         while True:
             dt = min(reloj.tick(FPS) / 1000.0, 0.05)
+            v = pygame.display.get_surface()
+            if v is not None and v.get_size() != self.win_size:
+                self.on_resize(*v.get_size())
             self.eventos()
-            for _ in range(self.vel_juego if (self.estado == "jugando" and not self.pausa) else 1):
+            reps = self.vel_juego if (self.estado == "jugando" and not self.pausa) else 1
+            for _ in range(reps):
                 self.actualizar(dt)
             self.dibujar()
+            self.presentar()
             pygame.display.flip()
 
 # ============================================================ MAIN
@@ -4103,17 +5354,33 @@ def main():
     except Exception:
         pass
     pygame.init()
-    try:
-        pant = pygame.display.set_mode((ANCHO, ALTO), pygame.SCALED | pygame.RESIZABLE)
-    except Exception:
-        pant = pygame.display.set_mode((ANCHO, ALTO))
-    pygame.display.set_caption("NOVA CORE — v2.3 árbol tecnológico")
-    init_sonidos()
     cargar_stats()
+    try:
+        if STATS.get("pantalla_completa"):
+            pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        else:
+            pygame.display.set_mode((BASE_W, BASE_H), pygame.RESIZABLE)
+    except Exception:
+        pygame.display.set_mode((BASE_W, BASE_H))
+    pygame.display.set_caption("NOVA CORE — v%s" % VERSION.split("-")[0])
+    init_sonidos()
+    guardar_stats()          # crea novacore_datos.json junto al ejecutable
     juego = Juego()
     GESTOR = GestorMods(juego)
     GESTOR.evento("al_iniciar")
-    juego.ejecutar(pant)
+    juego.refrescar_save()
+    juego.ejecutar()
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        try:
+            with open(os.path.join(BASE_DIR, "novacore_error.log"), "a", encoding="utf-8") as f:
+                f.write("--- %s ---\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+                f.write(traceback.format_exc() + "\n")
+        except Exception:
+            pass
+        raise
